@@ -186,6 +186,52 @@ describe('builtin-rules', () => {
             const deployed = await deployBuiltinRules(teamConfig);
             expect(deployed).toBe(1);
         });
+
+        it('skips teamai-recall.md for agy in both scopes and cleans up unedited 0.30.0 copies while keeping member edits', async () => {
+            const agyUserRules = path.join(tmpDir, '.gemini', 'config', 'rules');
+            const projectRoot = path.join(tmpDir, 'project');
+            const agyProjectRules = path.join(projectRoot, '.agents', 'rules');
+            fs.mkdirSync(agyUserRules, { recursive: true });
+            fs.mkdirSync(agyProjectRules, { recursive: true });
+
+            const teamConfig = {
+                toolPaths: {
+                    agy: {
+                        rules: '.agents/rules',
+                        userScope: { rules: '.gemini/config/rules' },
+                    },
+                },
+            } as any;
+            const projectLocal = {
+                repo: { localPath: path.join(tmpDir, 'repo'), remote: 'https://example.com/repo.git' },
+                username: 'testuser',
+                additionalRoles: [],
+                scope: 'project',
+                projectRoot,
+                enabledAgents: ['agy'],
+            } as any;
+
+            const { deployBuiltinRules, recallTexts } = await import('../builtin-rules.js');
+            const { renderRuleForTool } = await import('../resources/rule-format.js');
+            const rendered = renderRuleForTool('agy', (await recallTexts(undefined)).rule);
+
+            // Seed unedited 0.30.0 copies in both user and project scopes.
+            const userRecall = path.join(agyUserRules, 'teamai-recall.md');
+            const projectRecall = path.join(agyProjectRules, 'teamai-recall.md');
+            fs.writeFileSync(userRecall, rendered);
+            fs.writeFileSync(projectRecall, rendered);
+
+            await deployBuiltinRules(teamConfig);
+            expect(fs.existsSync(userRecall)).toBe(false);
+
+            await deployBuiltinRules(teamConfig, projectLocal);
+            expect(fs.existsSync(projectRecall)).toBe(false);
+
+            // A hand-edited copy is kept untouched.
+            fs.writeFileSync(projectRecall, '---\ntrigger: always_on\n---\n\nMy custom rule.\n');
+            await deployBuiltinRules(teamConfig, projectLocal);
+            expect(fs.readFileSync(projectRecall, 'utf-8')).toBe('---\ntrigger: always_on\n---\n\nMy custom rule.\n');
+        });
     });
 
     describe('BUILTIN_RULE_NAMES', () => {

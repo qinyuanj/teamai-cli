@@ -143,7 +143,14 @@ export type Activation =
   | { readonly key: 'instructions'; readonly in: 'project'; readonly path: string };
 
 /** One file per rule in the scope's configured rules directory, rendered by its rules format or copied verbatim. */
-export type RulesDir<R> = { readonly channel: 'dir'; readonly format: RuleFormatId | 'verbatim'; readonly reads: Reads<R>; readonly activation?: Activation };
+export type RulesDir<R> = {
+  readonly channel: 'dir';
+  readonly format: RuleFormatId | 'verbatim';
+  readonly reads: Reads<R>;
+  readonly activation?: Activation;
+  /** The tool's blocks file already carries the recall instructions in the same always-on rules context, so pull skips the separate `teamai-recall` rule file. */
+  readonly skipBuiltinRecallRule?: true;
+};
 
 /** The team rules as one block in the tool's blocks file for the scope; `label` names that file in doctor. */
 export type RulesInline = { readonly channel: 'inline'; readonly label: string };
@@ -174,6 +181,8 @@ export type BlocksTarget<R> = {
   readonly activation?: Activation;
   /** A surface of the tool reads no agents from the scope's agents directory, so the recall block tells it to run `teamai recall` itself. */
   readonly noRecallAgent?: true;
+  /** The tool natively loads the project's `AGENTS.md` alongside this blocks file, so managed blocks still in a retained `AGENTS.md` are omitted here. */
+  readonly readsNativeAgentsMd?: true;
   readonly reads: Reads<R>;
 };
 
@@ -1734,12 +1743,16 @@ export const TOOLS = {
       project: [{ base: 'project', path: '.agents/skills', when: 'workspaceUnder', evidence: 'verified' }],
     },
     rules: {
-      user: { channel: 'dir', format: 'agy', reads: [{ base: 'home', path: '.gemini/config/rules', evidence: 'verified' }] },
-      project: { channel: 'dir', format: 'agy', reads: [{ base: 'project', path: '.agents/rules', when: 'workspaceUnder', evidence: 'verified' }] },
+      user: { channel: 'dir', format: 'agy', reads: [{ base: 'home', path: '.gemini/config/rules', evidence: 'verified' }], skipBuiltinRecallRule: true },
+      project: { channel: 'dir', format: 'agy', reads: [{ base: 'project', path: '.agents/rules', when: 'workspaceUnder', evidence: 'verified' }], skipBuiltinRecallRule: true },
     },
     blocks: {
       user: { channel: 'file', file: { in: 'rules-dir', name: 'teamai-context.md', owned: true, header: 'trigger-always-on' }, reads: [{ base: 'home', path: '.gemini/config/rules', evidence: 'verified' }] },
-      project: { channel: 'file', file: { in: 'rules-dir', name: 'teamai-context.md', owned: true, header: 'trigger-always-on' }, reads: [{ base: 'project', path: '.agents/rules', when: 'workspaceUnder', evidence: 'verified' }] },
+      project: {
+        channel: 'file', file: { in: 'rules-dir', name: 'teamai-context.md', owned: true, header: 'trigger-always-on' },
+        readsNativeAgentsMd: true,
+        reads: [{ base: 'project', path: '.agents/rules', when: 'workspaceUnder', evidence: 'verified' }],
+      },
     },
     agents: {
       user: { reads: [{ base: 'home', path: '.gemini/config/agents', evidence: 'verified' }] },
@@ -1972,6 +1985,20 @@ export function ruleFormatIdOf(tool: string): RuleFormatId | 'verbatim' {
   }
 
   return 'verbatim';
+}
+
+/** Whether `tool` in `scope` skips the separate `teamai-recall` rule file because its blocks file already delivers recall into the same always-on rules context. */
+export function skipsBuiltinRecallRule(tool: string, scope: 'user' | 'project'): boolean {
+  const channel = channelsOf(tool).rules[scope];
+
+  return channel instanceof Object && channel.channel === 'dir' && channel.skipBuiltinRecallRule === true;
+}
+
+/** Whether `tool`'s project blocks file is loaded alongside the project's native `AGENTS.md`. */
+export function readsNativeAgentsMdInProject(tool: string): boolean {
+  const channel = channelsOf(tool).blocks.project;
+
+  return channel instanceof Object && channel.channel === 'file' && channel.readsNativeAgentsMd === true;
 }
 
 /** How a project's team rules reach `tool` at run time, if they do. */
