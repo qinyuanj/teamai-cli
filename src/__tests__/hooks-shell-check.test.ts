@@ -212,7 +212,7 @@ describe('injectHooksToAllTools — codebuddy explicitly launches Git Bash (win3
     const claudeCommand = getDispatchCommand('session-start', 'claude');
     const codexCommand = getDispatchCommand('session-start', 'codex');
 
-    expect(claudeCommand).toBe(`"${fakeGitBash(tmp).split(path.sep).join('/')}" -lc "teamai hook-dispatch session-start --tool claude 2>/dev/null" || true`);
+    expect(claudeCommand).toBe(`"${fakeGitBash(tmp).split(path.sep).join('/')}" -c "teamai hook-dispatch session-start --tool claude 2>/dev/null" || true`);
     expect(codexCommand).toBe('bash -lc "teamai hook-dispatch session-start --tool codex 2>/dev/null" || true');
   });
 

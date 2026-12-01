@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { argvVerdict, ATTEMPT_ENV, childPayload, FOREGROUND_PAYLOAD_KEYS, HTTP_ENDPOINT_ENVS, isHttpEnrolled, LAUNCHED_BY_ENV, promptAnswersInForeground, recordLoginEnrolment, runHookFastPath } from '../hook-fast-path.js';
+import { argvVerdict, ATTEMPT_ENV, childPayload, FOREGROUND_PAYLOAD_KEYS, HTTP_ENDPOINT_ENVS, isHttpEnrolled, LAUNCHED_BY_ENV, LOGIN_DEFERRED_ENV, LOGIN_REENTRY_ENV, promptAnswersInForeground, recordLoginEnrolment, runHookFastPath, runLoginDeferredHook } from '../hook-fast-path.js';
 import { takePendingHint, writeContributeState } from '../contribute-check.js';
 import { takePendingPackageHint } from '../pkg/pkg-hint.js';
 import { takePendingMrHint } from '../mr-hint.js';
@@ -100,6 +100,22 @@ describe('runHookFastPath', () => {
     const stdin = () => { throw new Error('stdin opened'); };
 
     expect(await runHookFastPath(READ, { env: {}, platform: 'win32', stdin, entry: 'unused' })).toBe('full');
+  });
+});
+
+describe('runLoginDeferredHook guards', () => {
+  const stdin = () => { throw new Error('stdin opened'); };
+
+  it('never spawns a login bash on Windows even when TEAMAI_HOOK_LOGIN=deferred is set', async () => {
+    expect(await runLoginDeferredHook(READ, { env: { [LOGIN_DEFERRED_ENV]: 'deferred' }, platform: 'win32', stdin })).toBeNull();
+  });
+
+  it('does not re-enter the login shell when the re-entry guard is already set', async () => {
+    expect(await runLoginDeferredHook(READ, {
+      env: { [LOGIN_DEFERRED_ENV]: 'deferred', [LOGIN_REENTRY_ENV]: '1' },
+      platform: 'darwin',
+      stdin,
+    })).toBeNull();
   });
 });
 

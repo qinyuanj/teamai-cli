@@ -180,6 +180,16 @@ describe('hookDispatchCli', () => {
       // The payload file is this child's to remove, read or not (#1812).
       expect(fs.existsSync(stdinFile)).toBe(false);
     });
+
+    it.each(['post-tool-use', 'prompt-submit'])('starts no background child for %s outside any scope without HTTP enrolment', async (event) => {
+      mockSpawn.mockClear();
+      mockDispatcher.hasBackground.mockReturnValue(true);
+      fs.writeFileSync(stdinFile, JSON.stringify({ session_id: 's', cwd: path.join(root, 'elsewhere'), tool_name: 'Read' }));
+
+      await hookDispatchCli(event, 'dshtest', '*', { stdinFile });
+
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
   });
 
   it('records an unexpected dispatch failure in debug.log while a silent hook prints nothing', async () => {

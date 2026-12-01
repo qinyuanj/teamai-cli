@@ -22,7 +22,7 @@ export function runHookCommand(command: string, opts: { cwd: string | undefined;
     const group = process.platform !== 'win32';
     const gitBash = process.platform === 'win32' ? findGitBashWindows() : null;
     const shell = process.platform === 'win32' ? (gitBash ?? true) : true;
-    const spawnArgs = process.platform === 'win32' && gitBash ? ['-lc', command] : [];
+    const spawnArgs = process.platform === 'win32' && gitBash ? ['-c', command] : [];
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;
@@ -41,7 +41,7 @@ export function runHookCommand(command: string, opts: { cwd: string | undefined;
     };
 
     const child = spawn(shell === true ? command : shell, spawnArgs, {
-      // Git Bash runs `-lc command` itself, so Node adds no shell of its own.
+      // Git Bash runs `-c command` itself, so Node adds no shell of its own.
       shell: shell === true,
       cwd: opts.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],

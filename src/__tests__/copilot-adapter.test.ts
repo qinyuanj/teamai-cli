@@ -476,8 +476,8 @@ describe('GitHub Copilot adapter', () => {
       const source = entry.bash.match(/--copilot-global ([^ "]+)/)?.[1];
       expect(source).toBeDefined();
       const dispatch = `teamai hook-dispatch session-start --tool copilot --copilot-global ${source}`;
-      expect(entry.bash).toBe(`"${bashExe}" -lc "${dispatch} 2>/dev/null" || true`);
-      expect(entry.powershell).toBe(`& "${bashExe}" -lc "${dispatch} 2>/dev/null"; exit 0`);
+      expect(entry.bash).toBe(`"${bashExe}" -c "${dispatch} 2>/dev/null" || true`);
+      expect(entry.powershell).toBe(`& "${bashExe}" -c "${dispatch} 2>/dev/null"; exit 0`);
       expect(entry.command).toBe(entry.bash);
     });
   });

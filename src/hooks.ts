@@ -2050,7 +2050,7 @@ function toCodexEntry(def: HookDef): CodexHookMatcher {
 // Bash path on Windows and keeps bare `bash` everywhere else (and on Windows
 // machines where Git Bash cannot be found, and for the Codex tools, which get
 // their Windows form through `commandWindows`).
-const BUILTIN_DISPATCH_COMMAND_RE = /^("[^"]+"|bash) -lc "(teamai hook-dispatch [^"]+) 2>\/dev\/null" \|\| true$/;
+const BUILTIN_DISPATCH_COMMAND_RE = /^("[^"]+"|bash) -l?c "(teamai hook-dispatch [^"]+) 2>\/dev\/null" \|\| true$/;
 
 /** A login-deferred built-in (`getLoginDeferredDispatchCommand`): its `else` branch is today's command without `|| true`. */
 const LOGIN_DEFERRED_COMMAND_RE = /^if \[ -x [^\]]+ \]; then [^;]+; else (.+); fi \|\| true$/;
@@ -2099,7 +2099,7 @@ function copilotPowershellCommand(command: string): string {
   // inside a double-quoted PowerShell string is interpolation-safe.
   return builtin.launcher === 'bash'
     ? `${builtin.dispatch} 2>$null; exit 0`
-    : `& ${builtin.launcher} -lc "${builtin.dispatch} 2>/dev/null"; exit 0`;
+    : `& ${builtin.launcher} -c "${builtin.dispatch} 2>/dev/null"; exit 0`;
 }
 
 function copilotGlobalSource(file: string): string {
