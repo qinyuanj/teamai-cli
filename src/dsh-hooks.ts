@@ -7,20 +7,231 @@
  * member's `$DSH_HOME/cordis.patch.yml`, which dsh applies on every boot (#1219).
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
+import { z } from 'zod';
+import { getAgentVersion } from './agent-version.js';
 import { reconcileHooks } from './hooks.js';
 import type { BuiltinHookOverride } from './builtin-hooks.js';
 import { isAgentExcluded, type HookDef, type LocalConfig } from './types.js';
 import { hookAdapterDir } from './locate.js';
 import { toolHome } from './tool-home.js';
-import { pathExists, readFileSafe, remove, writeIfChanged } from './utils/fs.js';
+import { execCommand, formatCommand } from './utils/exec.js';
+import { pathExists, readFileSafe, readJsonObject, remove, writeIfChanged } from './utils/fs.js';
 import { log } from './utils/logger.js';
 
 export const DSH_HOOK_CONFIG_FILE = 'hooks.json';
 export const DSH_PATCH_FILE = 'cordis.patch.yml';
 export const DSH_HOOK_PLUGIN_ID = 'teamai-hooks-claude-code';
 export const DSH_HOOK_PLUGIN_PACKAGE = '@deepseek-ai/dsh-hooks-claude-code';
+export const DSH_HOOK_PROTOCOL_PACKAGE = '@deepseek-ai/dsh-hook-protocol';
+export const DSH_HOOK_PLUGIN_PACKAGES = [DSH_HOOK_PLUGIN_PACKAGE, DSH_HOOK_PROTOCOL_PACKAGE] as const;
+
+const DSH_PROFILES_DIR = 'profiles';
+
+// DeepSeek Harness rejects `dsh plugin --profile desktop` because Electron manages that profile.
+const DSH_RESERVED_DESKTOP_PROFILE = 'desktop';
+const DSH_PLUGIN_INSTALL_TIMEOUT_MS = 60_000;
+
+const PackageManifestSchema = z.object({
+  version: z.string().min(1),
+});
+
+export type DshPluginIssue =
+  | { readonly pkg: string; readonly kind: 'missing' }
+  | { readonly pkg: string; readonly kind: 'mismatch'; readonly installedVersion: string; readonly expectedVersion: string };
+
+export interface DshProfilePluginStatus {
+  readonly profile: string;
+  readonly issues: readonly DshPluginIssue[];
+  readonly ok: boolean;
+}
+
+export interface DshHookPluginsInspection {
+  readonly dshVersion: string;
+  readonly profiles: readonly DshProfilePluginStatus[];
+  readonly ok: boolean;
+}
+
+export function resolveDshProfilesDir(): string {
+  return path.join(toolHome('dsh'), DSH_PROFILES_DIR);
+}
+
+/** CLI-manageable profiles under `$DSH_HOME/profiles`, sorted with `default` first. */
+export async function listDshProfiles(): Promise<string[]> {
+  const dir = resolveDshProfilesDir();
+  let entries: fs.Dirent[];
+
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const profiles: string[] = [];
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.name.toLowerCase() === DSH_RESERVED_DESKTOP_PROFILE) continue;
+
+    if (entry.isDirectory()) {
+      profiles.push(entry.name);
+      continue;
+    }
+
+    if (entry.isSymbolicLink()) {
+      try {
+        if ((await fs.promises.stat(path.join(dir, entry.name))).isDirectory()) profiles.push(entry.name);
+      } catch {
+        // Ignore dangling symlinks.
+      }
+    }
+  }
+
+  return profiles.sort((a, b) => {
+    if (a === 'default') return -1;
+
+    if (b === 'default') return 1;
+
+    return a.localeCompare(b);
+  });
+}
+
+async function readInstalledPackageVersion(profileDir: string, pkg: string): Promise<string | null> {
+  const manifestPath = path.join(profileDir, 'node_modules', ...pkg.split('/'), 'package.json');
+  const read = await readJsonObject(manifestPath);
+
+  if (read.kind !== 'ok') return null;
+  const parsed = PackageManifestSchema.safeParse(read.value);
+
+  return parsed.success ? parsed.data.version : null;
+}
+
+/**
+ * Inspect whether `@deepseek-ai/dsh-hooks-claude-code` and its peer
+ * `@deepseek-ai/dsh-hook-protocol` are installed at the version matching
+ * `dsh --version` across every CLI profile under `$DSH_HOME/profiles`.
+ */
+export async function inspectDshHookPlugins(): Promise<DshHookPluginsInspection> {
+  const [dshVersion, profileNames] = await Promise.all([
+    getAgentVersion('dsh'),
+    listDshProfiles(),
+  ]);
+
+  const profilesDir = resolveDshProfilesDir();
+
+  const profiles = await Promise.all(profileNames.map(async (profile): Promise<DshProfilePluginStatus> => {
+    const profileDir = path.join(profilesDir, profile);
+
+    const [hooksVersion, protocolVersion] = await Promise.all([
+      readInstalledPackageVersion(profileDir, DSH_HOOK_PLUGIN_PACKAGE),
+      readInstalledPackageVersion(profileDir, DSH_HOOK_PROTOCOL_PACKAGE),
+    ]);
+
+    const issues: DshPluginIssue[] = [];
+
+    if (hooksVersion === null) {
+      issues.push({ pkg: DSH_HOOK_PLUGIN_PACKAGE, kind: 'missing' });
+    } else if (dshVersion && hooksVersion !== dshVersion) {
+      issues.push({ pkg: DSH_HOOK_PLUGIN_PACKAGE, kind: 'mismatch', installedVersion: hooksVersion, expectedVersion: dshVersion });
+    }
+
+    if (protocolVersion === null) {
+      issues.push({ pkg: DSH_HOOK_PROTOCOL_PACKAGE, kind: 'missing' });
+    } else if (dshVersion && protocolVersion !== dshVersion) {
+      issues.push({ pkg: DSH_HOOK_PROTOCOL_PACKAGE, kind: 'mismatch', installedVersion: protocolVersion, expectedVersion: dshVersion });
+    } else if (!dshVersion && hooksVersion !== null && protocolVersion !== hooksVersion) {
+      issues.push({ pkg: DSH_HOOK_PROTOCOL_PACKAGE, kind: 'mismatch', installedVersion: protocolVersion, expectedVersion: hooksVersion });
+    }
+
+    return { profile, issues, ok: issues.length === 0 };
+  }));
+
+  return {
+    dshVersion,
+    profiles,
+    ok: profiles.length > 0 && profiles.every((profile) => profile.ok),
+  };
+}
+
+function dshPluginSpecs(issues: readonly DshPluginIssue[], dshVersion: string): string[] {
+  return issues.map((issue) => {
+    const targetVersion = issue.kind === 'mismatch' ? issue.expectedVersion : (dshVersion || '<dsh-version>');
+
+    return `${issue.pkg}@${targetVersion}`;
+  });
+}
+
+function formatDshPluginInstallCommand(profile: string, specs: readonly string[]): string {
+  return formatCommand('dsh', ['plugin', '--profile', profile, 'add', ...specs]);
+}
+
+function describeIssue(issue: DshPluginIssue): string {
+  return issue.kind === 'missing'
+    ? `missing ${issue.pkg}`
+    : `${issue.pkg}@${issue.installedVersion} (expected ${issue.expectedVersion})`;
+}
+
+/** Human-readable diagnosis and exact `dsh plugin` fix command(s) for a failing inspection. */
+export function describeDshHookPluginProblems(inspection: DshHookPluginsInspection): string {
+  if (inspection.ok) return '';
+  const suffix = inspection.dshVersion ? `@${inspection.dshVersion}` : '@<dsh-version>';
+  const versionHint = inspection.dshVersion ? '' : ' (replace <dsh-version> with the output of `dsh --version`)';
+
+  if (inspection.profiles.length === 0) {
+    const specs = DSH_HOOK_PLUGIN_PACKAGES.map((pkg) => `${pkg}${suffix}`).join(' ');
+
+    return `DeepSeek Harness has no CLI profile under ${resolveDshProfilesDir()} with ${DSH_HOOK_PLUGIN_PACKAGE} and `
+      + `${DSH_HOOK_PROTOCOL_PACKAGE} installed, so dsh cannot load teamai's hooks. Run \`dsh plugin --profile <name> `
+      + `add ${specs}\` for each profile you use (for example \`headless\` or \`web\`)${versionHint}.`;
+  }
+
+  const broken = inspection.profiles.flatMap((profile) => {
+    if (profile.ok) return [];
+    const specs = dshPluginSpecs(profile.issues, inspection.dshVersion);
+    const cmd = formatDshPluginInstallCommand(profile.profile, specs);
+    const summary = profile.issues.map(describeIssue).join(' and ');
+
+    return [`DeepSeek Harness profile "${profile.profile}" has ${summary}. Run: \`${cmd}\``];
+  });
+
+  return `${broken.join('; ')}${versionHint}.`;
+}
+
+async function ensureDshHookPluginsInstalled(): Promise<void> {
+  const inspection = await inspectDshHookPlugins();
+
+  if (inspection.ok) return;
+
+  if (inspection.profiles.length === 0 || !inspection.dshVersion) {
+    log.warn(describeDshHookPluginProblems(inspection));
+
+    return;
+  }
+
+  for (const profile of inspection.profiles) {
+    if (profile.ok) continue;
+    const specs = dshPluginSpecs(profile.issues, inspection.dshVersion);
+    const args = ['plugin', '--profile', profile.profile, 'add', ...specs];
+    const cmd = formatCommand('dsh', args);
+
+    try {
+      const result = await execCommand('dsh', args, { timeoutMs: DSH_PLUGIN_INSTALL_TIMEOUT_MS });
+
+      if (result.code === 0) {
+        log.success(`Installed DeepSeek Harness hook plugins in profile "${profile.profile}" (${inspection.dshVersion})`);
+      } else {
+        const detail = (result.stderr || result.stdout).trim().replace(/\s+/g, ' ').slice(-200);
+        log.warn(`Could not install DeepSeek Harness hook plugins in profile "${profile.profile}"`
+          + `${detail ? ` (${detail})` : ''}. Run manually: \`${cmd}\`.`);
+      }
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      log.warn(`Could not install DeepSeek Harness hook plugins in profile "${profile.profile}" (${detail}). `
+        + `Run manually: \`${cmd}\`.`);
+    }
+  }
+}
 
 /**
  * Whether DeepSeek Harness is installed: its home (`toolHome('dsh')`) exists.
@@ -141,6 +352,8 @@ export interface DshHookReconcileOptions {
   builtinOverride?: BuiltinHookOverride;
   /** The team hook ids a workspace holds back (#913), kept as installed. */
   heldTeamHookIds?: readonly string[];
+  /** Install missing/mismatched hook plugins into existing DSH profiles (interactive runs only, never hook-triggered silent pulls). */
+  installPlugins?: boolean;
 }
 
 /**
@@ -189,5 +402,9 @@ export async function reconcileDshHooks(
       + 'does not load teamai\'s hooks. Fix the file, then run `teamai hooks inject`.');
   } else if (mounted) {
     log.success(`DeepSeek Harness loads teamai's hooks from ${homePatchPath}`);
+  }
+
+  if (opts.installPlugins) {
+    await ensureDshHookPluginsInstalled();
   }
 }

@@ -293,18 +293,38 @@ export async function channelReadiness(
     }
 
     case 'dsh-session-start': {
-      const { isDshHooksMounted, resolveDshHomePatchPath, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
+      const {
+        describeDshHookPluginProblems,
+        inspectDshHookPlugins,
+        isDshHooksMounted,
+        resolveDshHomePatchPath,
+        resolveDshHookConfigPath,
+      } = await import('./dsh-hooks.js');
+
       const configPath = resolveDshHookConfigPath();
 
+      const [mounted, installed, plugins] = await Promise.all([
+        isDshHooksMounted(configPath),
+        hooksInstalled(configPath, tool),
+        inspectDshHookPlugins(),
+      ]);
+
       const broken = [
-        ...await isDshHooksMounted(configPath) ? [] : [resolveDshHomePatchPath()],
-        ...await hooksInstalled(configPath, tool) ? [] : [configPath],
+        ...mounted ? [] : [resolveDshHomePatchPath()],
+        ...installed ? [] : [configPath],
+      ];
+
+      const fixes = [
+        ...(broken.length > 0
+          ? [`${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness sessions in this `
+            + `project get none of the team rules or instructions. ${rerun}`]
+          : []),
+        ...(plugins.ok ? [] : [describeDshHookPluginProblems(plugins)]),
       ];
 
       return {
-        ready: broken.length === 0,
-        fix: `${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness sessions in this `
-          + `project get none of the team rules or instructions. ${rerun}`,
+        ready: broken.length === 0 && plugins.ok,
+        fix: fixes.join(' '),
       };
     }
 

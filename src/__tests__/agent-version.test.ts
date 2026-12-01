@@ -104,6 +104,7 @@ describe('getAgentVersion with an npm-installed CLI', () => {
 describe.each([
   { tool: 'muse', output: 'Muse Code 1.4.6 (1.4.6-R6000.1)', version: '1.4.6' },
   { tool: 'agy', output: '1.4.10', version: '1.4.10' },
+  { tool: 'dsh', output: '0.2.2-rc.1', version: '0.2.2-rc.1' },
 ])('getAgentVersion for $tool', ({ tool, output, version }) => {
   let binDir: string;
   let savedPath: string | undefined;

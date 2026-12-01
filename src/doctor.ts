@@ -11,7 +11,7 @@ import { scoringUnavailable } from './scorers/home.js';
 import { scopeScoring } from './scorers/settings.js';
 import { readWorkspaceChildren } from './workspace-children.js';
 import { machineUnreadKeys, memberSettingLines, memberSettingsReport, type MemberSettingsReport } from './member-settings-report.js';
-import { pathExists, readFileSafe } from './utils/fs.js';
+import { pathExists, readFileSafe, readJsonObject } from './utils/fs.js';
 import { installationNotes } from './installations.js';
 import { hookSourceMatches } from './utils/hook-source.js';
 import { resolveCliEntry, teamaiWrapperPath, teamaiWrapperSource } from './builtin-hooks.js';
@@ -516,6 +516,47 @@ async function buildHookChecks(
         source: 'local',
         check: async () => hasPiHooks(),
         fix: 'Run `teamai hooks inject` to inject/update hooks',
+      });
+      continue;
+    }
+
+    if (tool === 'dsh') {
+      const { isDshInstalled } = await import('./dsh-hooks.js');
+
+      if (!await isDshInstalled()) continue;
+
+      const {
+        describeDshHookPluginProblems,
+        inspectDshHookPlugins,
+        isDshHooksMounted,
+        resolveDshHomePatchPath,
+        resolveDshHookConfigPath,
+      } = await import('./dsh-hooks.js');
+
+      const configPath = resolveDshHookConfigPath();
+      const homePatchPath = resolveDshHomePatchPath();
+
+      const [mounted, read, plugins] = await Promise.all([
+        isDshHooksMounted(configPath),
+        readJsonObject(configPath),
+        inspectDshHookPlugins(),
+      ]);
+
+      const hasHooks = read.kind === 'ok' && JSON.stringify(read.value).includes('hook-dispatch');
+      const brokenFiles = [...(mounted ? [] : [homePatchPath]), ...(hasHooks ? [] : [configPath])];
+
+      const fixes = [
+        ...(brokenFiles.length > 0
+          ? [`${brokenFiles.join(' and ')} ${brokenFiles.length === 1 ? 'is' : 'are'} missing or out of date. Run \`teamai hooks inject\` to rewrite ${brokenFiles.length === 1 ? 'it' : 'them'}.`]
+          : []),
+        ...(plugins.ok ? [] : [describeDshHookPluginProblems(plugins)]),
+      ];
+
+      checks.push({
+        name: 'teamai hooks in DeepSeek Harness',
+        source: 'local',
+        check: async () => brokenFiles.length === 0 && plugins.ok,
+        fix: fixes.join(' '),
       });
       continue;
     }
