@@ -1093,6 +1093,66 @@ describe('OpenCode instructions ownership (#945)', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('omits blocks from agy teamai-context.md on the first pull when another active target writes project AGENTS.md', async () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-agy-first-pull-')));
+    const home = path.join(root, 'home');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    try {
+      fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+      const projectRoot = path.join(root, 'project');
+      fs.mkdirSync(path.join(projectRoot, '.custom', 'skills'), { recursive: true });
+      const agentsMd = path.join(projectRoot, 'AGENTS.md');
+      const contextFile = path.join(projectRoot, '.agents', 'rules', 'teamai-context.md');
+
+      // Custom tool targets project AGENTS.md directly (no agents dir -> directRecall), alongside agy (has recall agent).
+      const teamConfig = TeamaiConfigSchema.parse({
+        team: 't',
+        repo: 'https://example.invalid/t.git',
+        toolPaths: {
+          custom: { skills: '.custom/skills', claudemd: 'AGENTS.md' },
+        },
+      });
+      const localConfig = {
+        repo: { localPath: path.join(root, 'repo'), remote: 'https://example.invalid/t.git' },
+        username: 'u', additionalRoles: [], scope: 'project', projectRoot, enabledAgents: ['agy', 'custom'],
+      } as unknown as LocalConfig;
+
+      // Fresh repo: AGENTS.md does not exist on disk yet.
+      expect(fs.existsSync(agentsMd)).toBe(false);
+      const resolved = await resolveInstructionTargets(teamConfig, localConfig);
+      expect(resolved.targets.map((t) => t.path)).toContain(agentsMd);
+      expect(resolved.targets.map((t) => t.path)).toContain(contextFile);
+
+      // When only subagent `recall` is supplied (no `directRecall`), AGENTS.md receives no recall block, so agy keeps its own recall.
+      const recallOnlyPlan = await planInstructionFiles(resolved.targets, { recall: recallBlock('subagent recall') });
+      expect(recallOnlyPlan.changes.find((c) => c.path === contextFile)?.content).toContain('subagent recall');
+
+      // Normal pull supplies culture + both recall variants: AGENTS.md receives them, and agy teamai-context.md is NOT created on Pull #1.
+      const pull1 = await planInstructionFiles(resolved.targets, {
+        culture: culture('Ship small PRs.'),
+        recall: recallBlock('subagent recall'),
+        directRecall: recallBlock('direct recall'),
+      });
+      await applyInstructionPlan(pull1, { dryRun: false });
+      expect(fs.readFileSync(agentsMd, 'utf8')).toContain('Ship small PRs.');
+      expect(fs.readFileSync(agentsMd, 'utf8')).toContain('direct recall');
+      expect(fs.existsSync(contextFile)).toBe(false);
+
+      // Pull #2 plans zero changes (1st run == 2nd run).
+      const resolved2 = await resolveInstructionTargets(teamConfig, localConfig);
+      const pull2 = await planInstructionFiles(resolved2.targets, {
+        culture: culture('Ship small PRs.'),
+        recall: recallBlock('subagent recall'),
+        directRecall: recallBlock('direct recall'),
+      });
+      expect(pull2.changes).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('every tool and toolPaths shape keeps its instructions (#945)', () => {
