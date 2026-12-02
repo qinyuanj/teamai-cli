@@ -1,14 +1,16 @@
 import path from 'node:path';
-import { ensureDir, writeFile, pathExists } from './utils/fs.js';
+import { ensureDir, writeFile, pathExists, readFileSafe } from './utils/fs.js';
 import { log } from './utils/logger.js';
 import { packageRoot } from './package-info.js';
 import { renderRuleForTool, ruleFileExtensionForTool } from './resources/rule-format.js';
+import { teamRuleBody } from './resources/team-rule.js';
 import type { TeamaiConfig, LocalConfig } from './types.js';
 import { installOf, locate, ownOf, writable, type Install } from './locate.js';
+import { skipsBuiltinRecallRule } from './tools.js';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
 import type { DeliveryRecorder } from './git-exclude-delivered.js';
-import { recordDelivered, type DeliveryLedger } from './resources/delivered-copies.js';
+import { contentHash, isLink, keepsTrackedCopy, recordDelivered, removeDelivered, type DeliveryLedger } from './resources/delivered-copies.js';
 import { isLanguageVariant, RESOURCE_LAYOUTS, Resources, type ShippedFile, type TeamaiLayer } from './resources/resolver.js';
 import { DeliveredFolders } from './resources/delivered-folders.js';
 import { FolderFiles } from './resources/folder-files.js';
@@ -99,6 +101,31 @@ export async function deployBuiltinRules(
         const rulesDir = own.path;
 
         if (!await pathExists(rulesDir)) continue;
+
+        // Tools whose blocks file already delivers recall into the same always-on rules
+        // context skip teamai-recall<ext>, and pull cleans up any unedited copy left by earlier releases.
+        if (skipsBuiltinRecallRule(tool, install.scope)) {
+            if (!options?.dryRun) {
+                const ext = ruleFileExtensionForTool(tool);
+
+                for (const candidateExt of new Set<string>([ext, '.md'])) {
+                    const destFile = path.join(rulesDir, `${RECALL_RULE_NAME}${candidateExt}`);
+
+                    if (await isLink(destFile)) continue;
+                    const diskContent = await readFileSafe(destFile);
+
+                    if (diskContent === null) continue;
+
+                    if (isDeliveredRecallRuleCopy(diskContent, tool, recall?.rule ?? null, options?.ledger?.previous?.[destFile])
+                        && !await keepsTrackedCopy(destFile)) {
+                        await removeDelivered(options?.ledger, destFile);
+                        log.debug(`Removed redundant built-in rule ${RECALL_RULE_NAME} from ${tool}`);
+                    }
+                }
+            }
+
+            continue;
+        }
 
         // A dry run writes nothing: it reports where each rule would land (#915).
         if (options?.dryRun) {
@@ -195,6 +222,22 @@ const DEPLOYED_RECALL_RULE_HASHES = new Set<string>([
  */
 export function isDeployedRecallRule(content: string): boolean {
     return DEPLOYED_RECALL_RULE_HASHES.has(crypto.createHash('sha256').update(content).digest('hex'));
+}
+
+/** True when `diskContent` is an unedited `teamai-recall` rule copy teamai delivered for `tool` (verbatim or formatted). */
+function isDeliveredRecallRuleCopy(
+    diskContent: string,
+    tool: string,
+    currentRule: string | null,
+    recordedHash: string | undefined,
+): boolean {
+    if (recordedHash !== undefined && contentHash(diskContent) === recordedHash) return true;
+
+    if (currentRule !== null && diskContent === renderRuleForTool(tool, currentRule)) return true;
+
+    if (isDeployedRecallRule(diskContent)) return true;
+
+    return isDeployedRecallRule(`${teamRuleBody(diskContent)}\n`);
 }
 
 /** teamai's recall rule, which a team replaces with a folder of this name at the root of `rules/` (#1787). */
