@@ -1248,14 +1248,17 @@ describe('reconcileTeamHooksForConfig — the form of Claude Code\'s PostToolUse
     expect(await postToolUse()).toEqual(LOGIN_DEFERRED);
   });
 
-  it('keeps today\'s entries on Windows, whose hooks run no POSIX shell, past the floor too', async () => {
+  it('keeps today\'s entries on Windows, whose hooks run no login shell, past the floor too', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
     vi.mocked(getAgentVersion).mockResolvedValue('2.1.322');
 
     await reconcileTeamHooksForConfig(teamConfig, localConfig());
 
-    expect(await postToolUse()).toEqual(WAITED);
-    expect(await userPromptSubmit()).toEqual(PROMPT);
+    const post = await postToolUse();
+    const prompt = await userPromptSubmit();
+
+    expect(post).toEqual([{ matcher: '*', command: expect.stringMatching(/ -c "teamai hook-dispatch post-tool-use --tool claude 2>\/dev\/null" \|\| true$/) }]);
+    expect(prompt).toEqual([{ matcher: '*', command: expect.stringMatching(/ -c "teamai hook-dispatch prompt-submit --tool claude 2>\/dev\/null" \|\| true$/) }]);
   });
 
   it('replaces the pair of entries a release before #1801 wrote with the two entries and nothing else', async () => {

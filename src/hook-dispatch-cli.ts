@@ -621,7 +621,9 @@ async function runHookDispatch(
 
     // Outside any scope, a tool call's or a prompt's background pass has no
     // handler left but the HTTP local agent's (#1788).
-    if (bgOnly && !localConfig && (event === 'post-tool-use' || event === 'prompt-submit') && !isHttpEnrolled(process.env)) {
+    const noScopeBackground = !localConfig && (event === 'post-tool-use' || event === 'prompt-submit') && !isHttpEnrolled(process.env);
+
+    if (bgOnly && noScopeBackground) {
       log.debug(`[hook-dispatch] ${event}/${tool} no scope`);
 
       return;
@@ -673,7 +675,7 @@ async function runHookDispatch(
     // start working while we run the inline (foreground) pass.
     let settling: Promise<void> | undefined;
 
-    if (dispatcher.hasBackground(event, matcher)) {
+    if (!noScopeBackground && dispatcher.hasBackground(event, matcher)) {
       // Preserve one fallback ID across the parent and detached child. Without
       // this, hosts that omit session_id produce different PID-based IDs and
       // the foreground and post-pull paths can claim the same hint twice.
