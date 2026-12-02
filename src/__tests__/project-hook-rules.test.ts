@@ -8,7 +8,12 @@ vi.mock('../config.js', async (importOriginal) => ({
   detectProjectConfig: vi.fn().mockResolvedValue(null),
 }));
 
+vi.mock('../agent-version.js', () => ({
+  getAgentVersion: vi.fn(async () => ''),
+}));
+
 import { buildHandlerRegistry } from '../hook-handlers.js';
+import { getAgentVersion } from '../agent-version.js';
 import { RulesHandler, ruleChannelNotes } from '../resources/rules.js';
 import { buildChecks, resolveDoctorContext } from '../doctor.js';
 import { detectProjectConfig } from '../config.js';
@@ -72,6 +77,7 @@ beforeEach(async () => {
   userRepo = path.join(tmpDir, 'user-team-repo');
   vi.stubEnv('HOME', homeDir);
   vi.stubEnv('DSH_HOME', '');
+  vi.mocked(getAgentVersion).mockReset().mockResolvedValue('');
   await fse.outputFile(path.join(repoPath, 'teamai.yaml'), 'team: test\nrepo: https://example.invalid/x/team.git\n');
   await fse.outputFile(path.join(repoPath, 'rules', 'codeword.md'), PROJECT_RULE);
   await fse.outputFile(path.join(repoPath, 'rules', 'scoped.md'), SCOPED);
@@ -348,12 +354,74 @@ describe('doctor checks the hook or extension that adds the project rules (#946)
     expect(await find(['zcode'], DELIVERS)).toBeUndefined();
   });
 
-  it('dsh: passes once the hook config is written and mounted', async () => {
-    await fse.ensureDir(path.join(homeDir, '.dsh'));
+  const seedDshPlugins = async (dshHome: string, profile: string, hooksVersion: string, protocolVersion: string | null = hooksVersion) => {
+    await fse.outputJson(
+      path.join(dshHome, 'profiles', profile, 'node_modules', '@deepseek-ai', 'dsh-hooks-claude-code', 'package.json'),
+      { name: '@deepseek-ai/dsh-hooks-claude-code', version: hooksVersion },
+    );
+    if (protocolVersion !== null) {
+      await fse.outputJson(
+        path.join(dshHome, 'profiles', profile, 'node_modules', '@deepseek-ai', 'dsh-hook-protocol', 'package.json'),
+        { name: '@deepseek-ai/dsh-hook-protocol', version: protocolVersion },
+      );
+    }
+  };
+
+  it('dsh: fails when hook config is mounted but hook plugins are missing, naming the fix command', async () => {
+    const dshHome = path.join(homeDir, '.dsh');
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'headless'));
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
     await reconcileDshHooks([], {});
 
+    const failing = (await find(['dsh'], DSH))!;
+    expect(await failing.check()).toBe(false);
+    expect(failing.fix).toContain('dsh plugin --profile headless add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+  });
+
+  it('dsh: fails on missing peer protocol or version mismatch against dsh --version, and passes once both match', async () => {
+    const dshHome = path.join(homeDir, '.dsh');
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+    await fse.ensureDir(dshHome);
+    await reconcileDshHooks([], {});
+
+    // Missing peer dependency
+    await seedDshPlugins(dshHome, 'default', '0.2.2-rc.1', null);
+    const missingPeer = (await find(['dsh'], DSH))!;
+    expect(await missingPeer.check()).toBe(false);
+    expect(missingPeer.fix).toContain('dsh plugin --profile default add @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+
+    // Version mismatch (0.0.1-rc.5 vs 0.2.2-rc.1)
+    await seedDshPlugins(dshHome, 'default', '0.0.1-rc.5', '0.0.1-rc.1');
+    const mismatched = (await find(['dsh'], DSH))!;
+    expect(await mismatched.check()).toBe(false);
+    expect(mismatched.fix).toContain('0.0.1-rc.5');
+    expect(mismatched.fix).toContain('dsh plugin --profile default add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+
+    // Both matching -> passes
+    await seedDshPlugins(dshHome, 'default', '0.2.2-rc.1', '0.2.2-rc.1');
     const passing = (await find(['dsh'], DSH))!;
     expect(await passing.check()).toBe(true);
+  });
+
+  it('dsh: also catches missing hook plugins in user scope', async () => {
+    const dshHome = path.join(homeDir, '.dsh');
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'default'));
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+    await reconcileDshHooks([], {});
+    vi.mocked(detectProjectConfig).mockResolvedValue(null);
+    await fse.outputFile(
+      path.join(homeDir, '.teamai', 'config.yaml'),
+      `repo:\n  localPath: ${userRepo}\n  remote: https://example.invalid/x/personal.git\nusername: u\nenabledAgents: [dsh]\n`,
+    );
+    const ctx = (await resolveDoctorContext())!;
+    const check = (await buildChecks(ctx)).find((c) => c.name === 'teamai hooks in DeepSeek Harness');
+    expect(check).toBeDefined();
+    expect(await check!.check()).toBe(false);
+    expect(check!.fix).toContain('dsh plugin --profile default add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+
+    await seedDshPlugins(dshHome, 'default', '0.2.2-rc.1', '0.2.2-rc.1');
+    const passing = (await buildChecks(ctx)).find((c) => c.name === 'teamai hooks in DeepSeek Harness');
+    expect(await passing!.check()).toBe(true);
   });
 
   it('dsh: is checked where $DSH_HOME says dsh lives, as pull finds it', async () => {
@@ -469,8 +537,17 @@ describe('a session-start channel is ready only once teamai\'s hook is where the
   const install: Record<'zcode' | 'dsh' | 'muse', () => Promise<void>> = {
     zcode: () => reconcileHooks(path.join(homeDir, '.zcode', 'cli', 'config.json'), 'zcode'),
     dsh: async () => {
-      await fse.ensureDir(path.join(homeDir, '.dsh'));
+      const dshHome = path.join(homeDir, '.dsh');
+      await fse.ensureDir(dshHome);
       await reconcileDshHooks([], {});
+      await fse.outputJson(
+        path.join(dshHome, 'profiles', 'default', 'node_modules', '@deepseek-ai', 'dsh-hooks-claude-code', 'package.json'),
+        { name: '@deepseek-ai/dsh-hooks-claude-code', version: '0.2.2-rc.1' },
+      );
+      await fse.outputJson(
+        path.join(dshHome, 'profiles', 'default', 'node_modules', '@deepseek-ai', 'dsh-hook-protocol', 'package.json'),
+        { name: '@deepseek-ai/dsh-hook-protocol', version: '0.2.2-rc.1' },
+      );
     },
     muse: () => reconcileHooks(path.join(homeDir, '.config', 'muse', 'settings.json'), 'muse'),
   };
@@ -489,5 +566,15 @@ describe('a session-start channel is ready only once teamai\'s hook is where the
     expect(before.ready).toBe(false);
     expect(before.fix).toContain('teamai hooks inject');
     expect(after.ready).toBe(true);
+  });
+
+  it('dsh: channelReadiness is false when hooks are mounted but plugins are missing', async () => {
+    await fse.ensureDir(path.join(homeDir, '.dsh', 'profiles', 'headless'));
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+    await reconcileDshHooks([], {});
+
+    const status = await channelReadiness('dsh', 'dsh-session-start', { teamConfig: teamConfig(), localConfig: config('project', ['dsh']) });
+    expect(status.ready).toBe(false);
+    expect(status.fix).toContain('dsh plugin --profile headless add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
   });
 });

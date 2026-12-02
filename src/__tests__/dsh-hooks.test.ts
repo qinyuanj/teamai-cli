@@ -8,12 +8,28 @@ vi.mock('../utils/logger.js', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), dim: vi.fn() },
 }));
 
+vi.mock('../agent-version.js', () => ({
+  getAgentVersion: vi.fn(async () => ''),
+}));
+
+vi.mock('../utils/exec.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../utils/exec.js')>()),
+  execCommand: vi.fn(async () => ({ stdout: '', stderr: '', code: 0 })),
+}));
+
 import {
   DSH_HOOK_CONFIG_FILE,
+  DSH_HOOK_PLUGIN_PACKAGE,
+  DSH_HOOK_PROTOCOL_PACKAGE,
   DSH_PATCH_FILE,
+  describeDshHookPluginProblems,
   dshSandboxNote,
+  inspectDshHookPlugins,
+  listDshProfiles,
   reconcileDshHooks,
 } from '../dsh-hooks.js';
+import { getAgentVersion } from '../agent-version.js';
+import { execCommand } from '../utils/exec.js';
 import { log } from '../utils/logger.js';
 import { reconcileHooksToAllTools } from '../hooks.js';
 import type { HookDef } from '../types.js';
@@ -30,6 +46,10 @@ describe('DeepSeek Harness hook bridge', () => {
     await fse.ensureDir(home);
     previousHome = process.env.HOME;
     process.env.HOME = home;
+    vi.mocked(getAgentVersion).mockReset().mockResolvedValue('');
+    vi.mocked(execCommand).mockReset().mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+    vi.mocked(log.warn).mockClear();
+    vi.mocked(log.success).mockClear();
   });
 
   afterEach(async () => {
@@ -222,5 +242,126 @@ describe('DeepSeek Harness hook bridge', () => {
     await fse.ensureDir(path.join(home, '.dsh'));
     await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { settingsOnly: true });
     expect(await fse.pathExists(path.join(home, '.teamai', 'dsh'))).toBe(false);
+  });
+
+  const seedPlugin = async (dshHome: string, profile: string, pkg: string, version: string) => {
+    const manifestFile = path.join(dshHome, 'profiles', profile, 'node_modules', ...pkg.split('/'), 'package.json');
+    await fse.outputJson(manifestFile, { name: pkg, version });
+  };
+
+  it('lists CLI profiles under $DSH_HOME/profiles, sorting default first and skipping reserved desktop', async () => {
+    const dshHome = path.join(home, '.dsh');
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'headless'));
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'default'));
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'web'));
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'desktop'));
+    await fse.outputFile(path.join(dshHome, 'profiles', 'not-a-profile.txt'), 'ignore');
+
+    expect(await listDshProfiles()).toEqual(['default', 'headless', 'web']);
+  });
+
+  it('inspects missing plugins, missing peer dependency, version mismatch, and healthy multi-profile installs', async () => {
+    const dshHome = path.join(home, '.dsh');
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+
+    // No profiles initialized yet -> not ok, actionable placeholder command.
+    await fse.ensureDir(dshHome);
+    const empty = await inspectDshHookPlugins();
+    expect(empty.ok).toBe(false);
+    expect(describeDshHookPluginProblems(empty)).toContain('dsh plugin --profile <name> add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+
+    // Profile with hooks plugin at wrong version (0.0.1-rc.5) and missing peer protocol.
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PLUGIN_PACKAGE, '0.0.1-rc.5');
+    const broken = await inspectDshHookPlugins();
+    expect(broken.ok).toBe(false);
+    expect(broken.profiles).toEqual([{
+      profile: 'default',
+      ok: false,
+      issues: [
+        { pkg: DSH_HOOK_PLUGIN_PACKAGE, kind: 'mismatch', installedVersion: '0.0.1-rc.5', expectedVersion: '0.2.2-rc.1' },
+        { pkg: DSH_HOOK_PROTOCOL_PACKAGE, kind: 'missing' },
+      ],
+    }]);
+    const fix = describeDshHookPluginProblems(broken);
+    expect(fix).toContain('0.0.1-rc.5');
+    expect(fix).toContain('0.2.2-rc.1');
+    expect(fix).toContain('dsh plugin --profile default add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+
+    // Fix default, add second profile headless missing only the peer package.
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PLUGIN_PACKAGE, '0.2.2-rc.1');
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PROTOCOL_PACKAGE, '0.2.2-rc.1');
+    await seedPlugin(dshHome, 'headless', DSH_HOOK_PLUGIN_PACKAGE, '0.2.2-rc.1');
+    const partial = await inspectDshHookPlugins();
+    expect(partial.ok).toBe(false);
+    expect(describeDshHookPluginProblems(partial)).not.toContain('--profile default');
+    expect(describeDshHookPluginProblems(partial)).toContain('dsh plugin --profile headless add @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1');
+
+    // Fix headless too -> healthy.
+    await seedPlugin(dshHome, 'headless', DSH_HOOK_PROTOCOL_PACKAGE, '0.2.2-rc.1');
+    const healthy = await inspectDshHookPlugins();
+    expect(healthy.ok).toBe(true);
+  });
+
+  it('catches peer version mismatch even when dsh binary version cannot be detected', async () => {
+    const dshHome = path.join(home, '.dsh');
+    vi.mocked(getAgentVersion).mockResolvedValue('');
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PLUGIN_PACKAGE, '0.2.2-rc.1');
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PROTOCOL_PACKAGE, '0.0.1-rc.1');
+
+    const mismatched = await inspectDshHookPlugins();
+    expect(mismatched.ok).toBe(false);
+    expect(mismatched.profiles[0].issues).toEqual([
+      { pkg: DSH_HOOK_PROTOCOL_PACKAGE, kind: 'mismatch', installedVersion: '0.0.1-rc.1', expectedVersion: '0.2.2-rc.1' },
+    ]);
+
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PROTOCOL_PACKAGE, '0.2.2-rc.1');
+    expect((await inspectDshHookPlugins()).ok).toBe(true);
+  });
+
+  it('installs missing plugins into existing profiles pinned to dsh --version on interactive reconcile, and skips healthy ones', async () => {
+    const dshHome = path.join(home, '.dsh');
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PLUGIN_PACKAGE, '0.2.2-rc.1');
+    await seedPlugin(dshHome, 'default', DSH_HOOK_PROTOCOL_PACKAGE, '0.2.2-rc.1');
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'headless'));
+
+    await reconcileDshHooks([], { manifestPath: manifest(), installPlugins: true });
+
+    expect(execCommand).toHaveBeenCalledTimes(1);
+    expect(execCommand).toHaveBeenCalledWith(
+      'dsh',
+      ['plugin', '--profile', 'headless', 'add', '@deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1', '@deepseek-ai/dsh-hook-protocol@0.2.2-rc.1'],
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+  });
+
+  it('warns with exact commands when dsh plugin add fails or dsh --version is unavailable, without throwing', async () => {
+    const dshHome = path.join(home, '.dsh');
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'headless'));
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+    vi.mocked(execCommand).mockResolvedValue({ stdout: '', stderr: 'offline error', code: 1 });
+
+    await expect(reconcileDshHooks([], { manifestPath: manifest(), installPlugins: true })).resolves.toBeUndefined();
+    expect(vi.mocked(log.warn).mock.calls.map((c) => c[0]).join('\n')).toContain(
+      'dsh plugin --profile headless add @deepseek-ai/dsh-hooks-claude-code@0.2.2-rc.1 @deepseek-ai/dsh-hook-protocol@0.2.2-rc.1',
+    );
+
+    vi.mocked(log.warn).mockClear();
+    vi.mocked(execCommand).mockClear();
+    vi.mocked(getAgentVersion).mockResolvedValue('');
+    await reconcileDshHooks([], { manifestPath: manifest(), installPlugins: true });
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(vi.mocked(log.warn).mock.calls.map((c) => c[0]).join('\n')).toContain('dsh plugin --profile headless add');
+  });
+
+  it('never runs dsh plugin add when installPlugins is false (silent/hook mode) or removeAll is true', async () => {
+    const dshHome = path.join(home, '.dsh');
+    await fse.ensureDir(path.join(dshHome, 'profiles', 'headless'));
+    vi.mocked(getAgentVersion).mockResolvedValue('0.2.2-rc.1');
+
+    await reconcileDshHooks([], { manifestPath: manifest(), installPlugins: false });
+    await reconcileDshHooks([], { manifestPath: manifest(), removeAll: true, installPlugins: true });
+
+    expect(execCommand).not.toHaveBeenCalled();
   });
 });

@@ -4129,6 +4129,8 @@ export async function reconcileHooksToAllTools(
     codexTrust?: CodexTrustPolicy;
     /** The tools whose records stay: another copy of their hooks could not be cleaned, and a retry needs them (#1221). */
     keepRecordsFor?: ReadonlySet<string>;
+    /** Install missing/mismatched DSH hook plugins into existing profiles (interactive runs only). */
+    installDshPlugins?: boolean;
   } = {},
 ): Promise<Set<string>> {
   // Without the manifest, reconcileHooks manages the built-in entries only.
@@ -4382,6 +4384,7 @@ export async function reconcileHooksToAllTools(
             removeAll: opts.removeAll,
             builtinOverride: opts.builtinOverride,
             heldTeamHookIds: opts.heldTeamHookIds,
+            installPlugins: opts.installDshPlugins,
           });
         }
       } catch (e) {
@@ -5245,6 +5248,7 @@ export async function reconcileTeamHooksForConfig(
     teamHookHistory: history,
     unwritten,
     codexTrust,
+    installDshPlugins: !opts.silent && !opts.removeAll,
   };
 
   if (localConfig.children) reconcileOptions.teamHookChildRoots = localConfig.children.roots;

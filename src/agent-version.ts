@@ -154,7 +154,7 @@ async function detectPiVersion(): Promise<string> {
 
 async function detectDshVersion(): Promise<string> {
   const raw = await execVersion('dsh');
-  const match = raw.match(/v?(\d+(?:\.\d+)*)/);
+  const match = raw.match(/v?(\d+(?:\.\d+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/);
 
   return match?.[1] ?? '';
 }

@@ -1274,20 +1274,40 @@ async function buildProjectRulesHookChecks(ctx: DoctorContext): Promise<Check[]>
   const { isDshInstalled } = await import('./dsh-hooks.js');
 
   if (!isAgentExcluded(localConfig, 'dsh') && await isDshInstalled()) {
-    const { isDshHooksMounted, resolveDshHomePatchPath, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
+    const {
+      describeDshHookPluginProblems,
+      inspectDshHookPlugins,
+      isDshHooksMounted,
+      resolveDshHomePatchPath,
+      resolveDshHookConfigPath,
+    } = await import('./dsh-hooks.js');
+
     const configPath = resolveDshHookConfigPath();
     const homePatchPath = resolveDshHomePatchPath();
-    const mounted = await isDshHooksMounted(configPath);
-    const read = await readJsonObject(configPath);
+
+    const [mounted, read, plugins] = await Promise.all([
+      isDshHooksMounted(configPath),
+      readJsonObject(configPath),
+      inspectDshHookPlugins(),
+    ]);
+
     const registered = read.kind === 'ok' && sessionStartDispatches(HookEventMapSchema.parse(read.value.hooks)).length > 0;
     const broken = [...(mounted ? [] : [homePatchPath]), ...(registered ? [] : [configPath])];
+
+    const fixes = [
+      ...(broken.length > 0
+        ? [`${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness `
+          + 'sessions in this project get none of the team rules. Run `teamai hooks inject` to rewrite '
+          + `${broken.length === 1 ? 'it' : 'them'}.`]
+        : []),
+      ...(plugins.ok ? [] : [describeDshHookPluginProblems(plugins)]),
+    ];
+
     checks.push({
       name: 'Project rules reach dsh through its session-start hook',
       source: 'local',
-      check: async () => broken.length === 0,
-      fix: `${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness `
-        + 'sessions in this project get none of the team rules. Run `teamai hooks inject` to rewrite '
-        + `${broken.length === 1 ? 'it' : 'them'}.`,
+      check: async () => broken.length === 0 && plugins.ok,
+      fix: fixes.join(' '),
     });
   }
 
