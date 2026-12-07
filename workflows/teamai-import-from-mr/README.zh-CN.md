@@ -69,7 +69,7 @@ flowchart TD
 
 ```bash
 mkdir -p workflows/teamai-import-from-mr
-cp "$(npm root -g)/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
 ```
 
 你写的文件会替换它的所有语言版本，而 `WORKFLOW.yaml` 按名称读取 `draft.zh.md`，所以两个都要保留。然后编辑它们，例如在 `draft.en.md` 里加上这一句：

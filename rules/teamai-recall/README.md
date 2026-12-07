@@ -42,7 +42,7 @@ Put only the files you change in `rules/teamai-recall/` at the root of the team 
 
 ```bash
 mkdir -p rules/teamai-recall
-cp "$(npm root -g)/teamai-cli/rules/teamai-recall/RULE.md" rules/teamai-recall/
+cp "$(npm root -g)/@agent/teamai-cli/rules/teamai-recall/RULE.md" rules/teamai-recall/
 ```
 
 Then add your own text to it, such as a skip condition:

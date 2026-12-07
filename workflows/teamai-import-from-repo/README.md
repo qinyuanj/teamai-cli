@@ -73,7 +73,7 @@ Put only the files you change in `workflows/teamai-import-from-repo/` at the roo
 
 ```bash
 mkdir -p workflows/teamai-import-from-repo
-cp "$(npm root -g)/teamai-cli/workflows/teamai-import-from-repo/narrative.md" workflows/teamai-import-from-repo/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-import-from-repo/narrative.md" workflows/teamai-import-from-repo/
 ```
 
 Then edit it, such as adding this to `narrative.md`:

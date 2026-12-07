@@ -69,7 +69,7 @@ Put only the files you change in `workflows/teamai-import-from-mr/` at the root 
 
 ```bash
 mkdir -p workflows/teamai-import-from-mr
-cp "$(npm root -g)/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
 ```
 
 A file you write replaces every language of it, and `WORKFLOW.yaml` reads `draft.zh.md` by name, so keep both. Then edit them, such as adding this to `draft.en.md`:
