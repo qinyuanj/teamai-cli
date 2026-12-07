@@ -1429,7 +1429,7 @@ describe 为调用它的会话提议每个输入并附 `why`：会话第一次�
 从包里自带的文件开始，修改、推送，再 pull：
 
 ```bash
-cp "$(npm root -g)/teamai-cli/workflows/teamai-share-learnings.yaml" workflows/teamai-share-learnings.yaml
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-share-learnings.yaml" workflows/teamai-share-learnings.yaml
 ```
 
 有六个默认工作流是文件夹，在包中位于 `workflows/<name>/WORKFLOW.yaml`，早期版本是 `workflows/<name>.yaml`：`teamai-import-from-mr`、`teamai-codebase-deep-enrich`、`teamai-import-from-repo`、`teamai-promote-learning`、`teamai-draft-learning-updates` 和 `teamai-finished-sessions`。团队已有的 `workflows/<name>.yaml` 仍会替换默认工作流。
@@ -1438,7 +1438,7 @@ cp "$(npm root -g)/teamai-cli/workflows/teamai-share-learnings.yaml" workflows/t
 
 ```bash
 mkdir -p workflows/teamai-import-from-mr
-cp "$(npm root -g)/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
 ```
 
 你写的文件会替换它的所有语言版本，而这个工作流按名字读取 `draft.zh.md`，所以两个都要保留。在英文提示词 `workflows/teamai-import-from-mr/draft.en.md` 中加一节：

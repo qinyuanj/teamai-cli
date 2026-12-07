@@ -1429,7 +1429,7 @@ describe proposes each input for the calling session with a `why`: the commit it
 Start from the file the package ships, edit it, push it, and pull:
 
 ```bash
-cp "$(npm root -g)/teamai-cli/workflows/teamai-share-learnings.yaml" workflows/teamai-share-learnings.yaml
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-share-learnings.yaml" workflows/teamai-share-learnings.yaml
 ```
 
 Six defaults are folders, at `workflows/<name>/WORKFLOW.yaml` in the package where earlier releases had `workflows/<name>.yaml`: `teamai-import-from-mr`, `teamai-codebase-deep-enrich`, `teamai-import-from-repo`, `teamai-promote-learning`, `teamai-draft-learning-updates` and `teamai-finished-sessions`. A `workflows/<name>.yaml` your team already has still replaces the default.
@@ -1438,7 +1438,7 @@ A folder of the same name changes a default that is a folder. Put only the files
 
 ```bash
 mkdir -p workflows/teamai-import-from-mr
-cp "$(npm root -g)/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-import-from-mr/"draft.*.md workflows/teamai-import-from-mr/
 ```
 
 A file you write replaces every language of it, and this workflow reads `draft.zh.md` by name, so keep both. Add a section to the English prompt, `workflows/teamai-import-from-mr/draft.en.md`:

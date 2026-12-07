@@ -76,7 +76,7 @@ flowchart TD
 
 ```bash
 mkdir -p workflows/teamai-codebase-deep-enrich
-cp "$(npm root -g)/teamai-cli/workflows/teamai-codebase-deep-enrich/component.md" workflows/teamai-codebase-deep-enrich/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-codebase-deep-enrich/component.md" workflows/teamai-codebase-deep-enrich/
 ```
 
 然后在 `component.md` 里加上这一句：

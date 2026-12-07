@@ -73,7 +73,7 @@ flowchart TD
 
 ```bash
 mkdir -p workflows/teamai-import-from-repo
-cp "$(npm root -g)/teamai-cli/workflows/teamai-import-from-repo/narrative.md" workflows/teamai-import-from-repo/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-import-from-repo/narrative.md" workflows/teamai-import-from-repo/
 ```
 
 然后编辑它，例如在 `narrative.md` 里加上这一句：

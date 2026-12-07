@@ -76,7 +76,7 @@ Put only the files you change in `workflows/teamai-codebase-deep-enrich/` at the
 
 ```bash
 mkdir -p workflows/teamai-codebase-deep-enrich
-cp "$(npm root -g)/teamai-cli/workflows/teamai-codebase-deep-enrich/component.md" workflows/teamai-codebase-deep-enrich/
+cp "$(npm root -g)/@agent/teamai-cli/workflows/teamai-codebase-deep-enrich/component.md" workflows/teamai-codebase-deep-enrich/
 ```
 
 Then add this to `component.md`:
