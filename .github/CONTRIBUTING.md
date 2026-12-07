@@ -72,6 +72,7 @@ src/
     gitlab/          # GitLab (GITLAB_TOKEN)
     gitcode/         # GitCode (GITCODE_TOKEN)
     codeup/          # Codeup (CODEUP_TOKEN)
+    gitea/           # Gitea, self-hosted (GITEA_URL + GITEA_TOKEN)
     cnb/             # CNB (cnb CLI or CNB_TOKEN)
     tgit/            # Tencent TGit (gf CLI)
     git/             # any Git host, no platform API

@@ -14,4 +14,6 @@ export { GitCodeProvider } from './gitcode/index.js';
 
 export { CodeupProvider } from './codeup/index.js';
 
+export { GiteaProvider } from './gitea/index.js';
+
 export { GenericGitProvider } from './git/index.js';
