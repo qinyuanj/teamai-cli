@@ -6,6 +6,8 @@ import { fetchGitHubPR } from './providers/github/mr-fetch.js';
 import { parseGitHubPullUrl } from './providers/github/api-url.js';
 import { fetchGitLabMR } from './providers/gitlab/mr-fetch.js';
 import { fetchTGitMR } from './providers/tgit/mr-fetch.js';
+import { fetchGiteaPR } from './providers/gitea/mr-fetch.js';
+import { isGiteaInstanceUrl } from './providers/gitea/repo-url.js';
 import type { MRData, MRFetchOptions, MRThread } from './types.js';
 import { log } from '@teamai/shared/log';
 
@@ -53,7 +55,15 @@ export async function fetchMR(url: string, opts: MRFetchOptions): Promise<MRData
     return fetchGitLabMR(url, opts);
   }
 
-  throw new Error(`Unsupported MR URL: ${url}. Only GitHub, TGit, GitLab and GitCode are supported`);
+  // Gitea (self-hosted only): `/pulls/<n>` is plural, unlike GitHub's `/pull/`.
+  // That route alone is not conclusive on an arbitrary host, so also require the
+  // host to be the configured Gitea instance — otherwise fall through rather
+  // than send a token somewhere unexpected.
+  if (/\/pulls\/\d+/.test(url) && isGiteaInstanceUrl(url)) {
+    return fetchGiteaPR(url, opts);
+  }
+
+  throw new Error(`Unsupported MR URL: ${url}. Only GitHub, TGit, GitLab, GitCode and Gitea are supported`);
 }
 
 /** Characters of the prompt the review threads may take (#1187). */
@@ -222,6 +232,12 @@ export function extractRepoUrlFromMrUrl(mrUrl: string): string {
 
   if (pathParts[dashIndex + 1] === 'merge_requests' && dashIndex >= 2) {
     return `${parsed.protocol}//${parsed.host}/${pathParts.slice(0, dashIndex).join('/')}.git`;
+  }
+
+  // Gitea: /owner/repo/pulls/123 — only on the configured instance, since
+  // `/pulls/` on an arbitrary host is not necessarily Gitea.
+  if (pathParts[2] === 'pulls' && pathParts.length >= 4 && isGiteaInstanceUrl(mrUrl)) {
+    return `${parsed.protocol}//${parsed.host}/${pathParts[0]}/${pathParts[1]}.git`;
   }
 
   // Cannot reliably extract; return empty string so caller skips incremental update

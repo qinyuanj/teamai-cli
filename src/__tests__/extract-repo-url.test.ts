@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { extractRepoUrlFromMrUrl } from '../import-mr.js';
 
@@ -8,6 +8,10 @@ import { extractRepoUrlFromMrUrl } from '../import-mr.js';
  * the teamwiki incremental update is silently skipped.
  */
 describe('extractRepoUrlFromMrUrl', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('extracts a GitHub PR repo URL', () => {
     expect(extractRepoUrlFromMrUrl('https://github.com/owner/repo/pull/123')).toBe('https://github.com/owner/repo.git');
   });
@@ -62,5 +66,27 @@ describe('extractRepoUrlFromMrUrl', () => {
 
   it('returns empty for an unrecognized URL', () => {
     expect(extractRepoUrlFromMrUrl('https://example.com/foo')).toBe('');
+  });
+
+  it('extracts a configured Gitea PR repo URL preserving scheme, host and owner/repo', () => {
+    vi.stubEnv('GITEA_URL', 'https://gitea.example.com');
+    expect(extractRepoUrlFromMrUrl('https://gitea.example.com/owner/repo/pulls/123'))
+      .toBe('https://gitea.example.com/owner/repo.git');
+  });
+
+  it('preserves a non-standard port on a configured Gitea instance', () => {
+    vi.stubEnv('GITEA_URL', 'http://gitea.internal:3000');
+    expect(extractRepoUrlFromMrUrl('http://gitea.internal:3000/owner/repo/pulls/123'))
+      .toBe('http://gitea.internal:3000/owner/repo.git');
+  });
+
+  it('returns empty for a Gitea pull URL on a host other than the configured instance', () => {
+    vi.stubEnv('GITEA_URL', 'https://gitea.example.com');
+    expect(extractRepoUrlFromMrUrl('https://other.example.com/owner/repo/pulls/123')).toBe('');
+  });
+
+  it('returns empty for a Gitea pull URL when no Gitea instance is configured', () => {
+    vi.stubEnv('GITEA_URL', '');
+    expect(extractRepoUrlFromMrUrl('https://gitea.example.com/owner/repo/pulls/123')).toBe('');
   });
 });

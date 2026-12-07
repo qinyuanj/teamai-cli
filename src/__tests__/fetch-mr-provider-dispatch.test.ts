@@ -12,29 +12,36 @@
  *
  * The parsers themselves are stubbed: this file tests dispatch only.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // `vi.mock` is hoisted above the imports, so its factories run before any
 // top-level `const` initializer would. `vi.hoisted` moves these stubs up with
 // them; a plain `const` here makes collection fail with a ReferenceError.
-const { github, tgit, gitlab, gitcode } = vi.hoisted(() => ({
+const { github, tgit, gitlab, gitcode, gitea } = vi.hoisted(() => ({
   github: vi.fn(async (url: string) => ({ provider: 'github', url })),
   tgit: vi.fn(async (url: string) => ({ provider: 'tgit', url })),
   gitlab: vi.fn(async (url: string) => ({ provider: 'gitlab', url })),
   gitcode: vi.fn(async (url: string) => ({ provider: 'gitcode', url })),
+  gitea: vi.fn(async (url: string) => ({ provider: 'gitea', url })),
 }));
 
 vi.mock('../providers/github/mr-fetch.js', () => ({ fetchGitHubPR: github }));
 vi.mock('../providers/tgit/mr-fetch.js', () => ({ fetchTGitMR: tgit }));
 vi.mock('../providers/gitlab/mr-fetch.js', () => ({ fetchGitLabMR: gitlab }));
 vi.mock('../providers/gitcode/mr-fetch.js', () => ({ fetchGitCodeMR: gitcode }));
+vi.mock('../providers/gitea/mr-fetch.js', () => ({ fetchGiteaPR: gitea }));
 
 import { fetchMR } from '../import-mr.js';
 
-const providers = { github, tgit, gitlab, gitcode };
+const providers = { github, tgit, gitlab, gitcode, gitea };
 
 beforeEach(() => {
   for (const fn of Object.values(providers)) fn.mockClear();
+  vi.stubEnv('GITEA_URL', '');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 /** The single provider that received the call. */
@@ -76,6 +83,34 @@ describe('fetchMR supports GitCode', () => {
   it('recognises www.gitcode.com', async () => {
     await fetchMR('https://www.gitcode.com/owner/repo/pull/1', {});
     expect(called()).toEqual(['gitcode']);
+  });
+});
+
+describe('fetchMR supports Gitea', () => {
+  const giteaBase = 'https://gitea.example.com';
+
+  it('routes a configured Gitea /pulls/<n> URL to the Gitea provider', async () => {
+    vi.stubEnv('GITEA_URL', giteaBase);
+    const url = `${giteaBase}/owner/repo/pulls/7`;
+
+    const result = await fetchMR(url, { discussions: false });
+    expect(called()).toEqual(['gitea']);
+    expect(result).toMatchObject({ provider: 'gitea', url });
+  });
+
+  it('leaves a /pulls/<n> URL on another host unrouted and never calls the Gitea fetcher', async () => {
+    vi.stubEnv('GITEA_URL', giteaBase);
+
+    await expect(fetchMR('https://evil.example.com/owner/repo/pulls/7', {}))
+      .rejects.toThrow('Unsupported MR URL');
+    expect(called()).toEqual([]);
+    expect(gitea).not.toHaveBeenCalled();
+  });
+
+  it('leaves a /pulls/<n> URL unrouted when no Gitea instance is configured', async () => {
+    await expect(fetchMR(`${giteaBase}/owner/repo/pulls/7`, {}))
+      .rejects.toThrow(/Unsupported MR URL: .*Gitea/);
+    expect(called()).toEqual([]);
   });
 });
 
