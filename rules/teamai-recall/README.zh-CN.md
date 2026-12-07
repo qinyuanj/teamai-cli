@@ -42,7 +42,7 @@ pull 会把 CRLF 换成 LF，并去掉末尾的一个换行。这些文件里没
 
 ```bash
 mkdir -p rules/teamai-recall
-cp "$(npm root -g)/teamai-cli/rules/teamai-recall/RULE.md" rules/teamai-recall/
+cp "$(npm root -g)/@agent/teamai-cli/rules/teamai-recall/RULE.md" rules/teamai-recall/
 ```
 
 然后在里面加上你自己的文字，例如一个跳过条件：
