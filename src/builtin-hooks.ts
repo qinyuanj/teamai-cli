@@ -292,8 +292,10 @@ export function getDispatchCommand(event: string, tool: string, matcher?: string
   const bin = binPath ?? 'teamai';
   const matcherArg = matcher && matcher !== '*' ? ` --matcher ${matcher}` : '';
   const shell = isCodexTool(tool) ? 'bash' : getHookShellCommand();
+  // Windows inherits PATH from the OS; Git Bash `-l` sources /etc/profile and git-prompt.sh, fanning out bash and git.
+  const flag = process.platform === 'win32' && !isCodexTool(tool) ? '-c' : '-lc';
 
-  return `${shell} -lc "${bin} hook-dispatch ${event} --tool ${tool}${matcherArg} 2>/dev/null" || true`;
+  return `${shell} ${flag} "${bin} hook-dispatch ${event} --tool ${tool}${matcherArg} 2>/dev/null" || true`;
 }
 
 /**
@@ -343,8 +345,9 @@ export function toolUsesPwshShell(tool: string): boolean {
  */
 export function getTeamHookDispatchCommand(event: string, tool: string): string {
   const shell = isCodexTool(tool) ? 'bash' : getHookShellCommand();
+  const flag = process.platform === 'win32' && !isCodexTool(tool) ? '-c' : '-lc';
 
-  return `${shell} -lc "teamai hook-dispatch ${event} --tool ${tool} --team-hooks"`;
+  return `${shell} ${flag} "teamai hook-dispatch ${event} --tool ${tool} --team-hooks"`;
 }
 
 /**
@@ -597,7 +600,12 @@ async function unwaitedFloorVersion(tool: string, source: HooksChannels['unwaite
  * on disk is teamai's own compares with, so a form a newer or an older teamai wrote is still recognised.
  */
 export function recognisedBuiltinHookDefs(tool: string): HookDef[] {
-  return [...BUILTIN_HOOK_FORMS.flatMap((form) => builtinHookDefs(tool, form)), ...retiredBuiltinHookDefs(tool)];
+  const current = [...BUILTIN_HOOK_FORMS.flatMap((form) => builtinHookDefs(tool, form)), ...retiredBuiltinHookDefs(tool)];
+
+  if (process.platform !== 'win32') return current;
+  const legacyLogin = current.flatMap((def) => (def.command.includes(' -c "') ? [{ ...def, command: def.command.replace(' -c "', ' -lc "') }] : []));
+
+  return [...current, ...legacyLogin];
 }
 
 function renderBuiltinDefs(tool: string, specs: BuiltinHookSpec[], form: BuiltinHookForm): HookDef[] {

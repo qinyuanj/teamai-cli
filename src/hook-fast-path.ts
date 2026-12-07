@@ -49,6 +49,9 @@ export const HTTP_ENDPOINT_ENVS = ['TEAMAI_HTTP_ENDPOINT', 'TEAMAI_ENDPOINT', 'T
  */
 export const LOGIN_DEFERRED_ENV = 'TEAMAI_HOOK_LOGIN';
 
+/** Guard set around `runThroughLoginShell` / deferred background login shells so a profile or wrapper cannot re-enter them. */
+export const LOGIN_REENTRY_ENV = 'TEAMAI_HOOK_LOGIN_ENTERED';
+
 /** `teamai <args>` as a login bash finds it: the command teamai installed before the login shell was deferred. */
 const LOGIN_SHELL_ARGS = ['-lc', 'exec teamai "$@"', 'teamai'] as const;
 
@@ -265,7 +268,8 @@ export async function runLoginDeferredHook(
   argv: readonly string[],
   options: { env: NodeJS.ProcessEnv; platform: NodeJS.Platform; stdin: () => Readable },
 ): Promise<number | null> {
-  if (options.env[LOGIN_DEFERRED_ENV] !== 'deferred' || argv[0] !== 'hook-dispatch') return null;
+  // Windows already inherits user/system PATH from the OS environment; spawning bare `bash -lc` there either hits WSL or fans out nested Git Bash login shells.
+  if (options.platform === 'win32' || options.env[LOGIN_DEFERRED_ENV] !== 'deferred' || options.env[LOGIN_REENTRY_ENV] === '1' || argv[0] !== 'hook-dispatch') return null;
   const env = hostEnvironment(options.env);
   const verdict = argvVerdict(argv, env, options.platform);
 
@@ -286,7 +290,7 @@ export async function runLoginDeferredHook(
     'bash',
     [...LOGIN_SHELL_ARGS, 'hook-dispatch', event, '--tool', tool, '--bg-only', ...(matcher === '*' ? [] : ['--matcher', matcher]), ...(payloadFile === null ? [] : ['--stdin-file', payloadFile])],
     payloadFile === null ? child.payload : '',
-    env,
+    { ...env, [LOGIN_REENTRY_ENV]: '1' },
   );
 
   // The background pass removes the file it reads; one that never started cannot.
@@ -346,7 +350,7 @@ function hostEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** `teamai <argv>` through a login bash, in the foreground: its output is the hook's, and its status is the answer. */
 function runThroughLoginShell({ argv, env, stdin }: { argv: readonly string[]; env: NodeJS.ProcessEnv; stdin: string | null }): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn('bash', [...LOGIN_SHELL_ARGS, ...argv], { env, stdio: [stdin === null ? 'inherit' : 'pipe', 'inherit', 'inherit'] });
+    const child = spawn('bash', [...LOGIN_SHELL_ARGS, ...argv], { env: { ...env, [LOGIN_REENTRY_ENV]: '1' }, stdio: [stdin === null ? 'inherit' : 'pipe', 'inherit', 'inherit'] });
 
     child.on('error', () => resolve(127));
     child.on('exit', (code) => resolve(code ?? 1));

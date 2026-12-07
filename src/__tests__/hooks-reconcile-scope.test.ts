@@ -1283,14 +1283,17 @@ describe('reconcileTeamHooksForConfig — the form of Claude Code\'s PostToolUse
     expect(await postToolUse()).toEqual(LOGIN_DEFERRED);
   });
 
-  it('keeps today\'s entries on Windows, whose hooks run no POSIX shell, past the floor too', async () => {
+  it('keeps today\'s entries on Windows, whose hooks run no login shell, past the floor too', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
     vi.mocked(getAgentVersion).mockResolvedValue('2.1.322');
 
     await reconcileTeamHooksForConfig(teamConfig, localConfig());
 
-    expect(await postToolUse()).toEqual(WAITED);
-    expect(await userPromptSubmit()).toEqual(PROMPT);
+    const post = await postToolUse();
+    const prompt = await userPromptSubmit();
+
+    expect(post).toEqual([{ matcher: '*', command: expect.stringMatching(/ -c "teamai hook-dispatch post-tool-use --tool claude 2>\/dev\/null" \|\| true$/) }]);
+    expect(prompt).toEqual([{ matcher: '*', command: expect.stringMatching(/ -c "teamai hook-dispatch prompt-submit --tool claude 2>\/dev\/null" \|\| true$/) }]);
   });
 
   it('replaces the pair of entries a release before #1801 wrote with the two entries and nothing else', async () => {
@@ -1601,6 +1604,21 @@ describe('reconcileTeamHooksForConfig — the form of the internal variants\' ho
     (await fse.readFile(path.join(__dirname, 'fixtures', 'hooks', `${original}${form === 'today' ? '' : '-login-deferred'}.json`), 'utf8'))
       .replaceAll(`--tool ${original} `, `--tool ${tool} `),
   ).hooks;
+  /** Windows keeps the reviewed entries but uses a non-login shell, whose resolved path is machine-specific. */
+  const windowsTodayAs = async (variant: Variant) => {
+    const hooks = await fixtureAs(variant, 'today') as Record<string, Array<{ hooks: Array<{ command?: unknown }> }>>;
+
+    if (variant.original === 'codex') return hooks;
+    for (const groups of Object.values(hooks)) {
+      for (const group of groups) {
+        for (const handler of group.hooks) {
+          if (handler.command) handler.command = expect.stringMatching(new RegExp(` -c "teamai hook-dispatch [^"]+ --tool ${variant.tool} `));
+        }
+      }
+    }
+
+    return hooks;
+  };
   const configFor = ({ tool, settings }: Variant) => ({ toolPaths: { [tool]: { settings } } }) as unknown as TeamaiConfig;
   const fileOf = ({ settings }: Variant) => path.join(home, settings);
   const platform = (name: NodeJS.Platform) => vi.spyOn(process, 'platform', 'get').mockReturnValue(name);
@@ -1613,10 +1631,10 @@ describe('reconcileTeamHooksForConfig — the form of the internal variants\' ho
     vi.restoreAllMocks();
   });
 
-  it.each(VARIANTS)('replaces today\'s entries of $tool with the login-deferred ones on POSIX, and gives them back on Windows', async (variant) => {
+  it.each(VARIANTS)('replaces today\'s entries of $tool with the login-deferred ones on POSIX, and uses a non-login shell on Windows', async (variant) => {
     platform('win32');
     await reconcileTeamHooksForConfig(configFor(variant), localConfig());
-    expect((await fse.readJson(fileOf(variant))).hooks).toEqual(await fixtureAs(variant, 'today'));
+    expect((await fse.readJson(fileOf(variant))).hooks).toEqual(await windowsTodayAs(variant));
 
     platform('darwin');
     await reconcileTeamHooksForConfig(configFor(variant), localConfig());
@@ -1626,7 +1644,7 @@ describe('reconcileTeamHooksForConfig — the form of the internal variants\' ho
 
     platform('win32');
     await reconcileTeamHooksForConfig(configFor(variant), localConfig());
-    expect((await fse.readJson(fileOf(variant))).hooks).toEqual(await fixtureAs(variant, 'today'));
+    expect((await fse.readJson(fileOf(variant))).hooks).toEqual(await windowsTodayAs(variant));
   });
 
   it.each(VARIANTS.filter(({ original }) => original === 'codex'))('keeps today\'s commandWindows in the login-deferred entries of $tool', async (variant) => {
