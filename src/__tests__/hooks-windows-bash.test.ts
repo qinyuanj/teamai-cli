@@ -101,11 +101,11 @@ describe('getDispatchCommand shell resolution', () => {
     vi.stubEnv('LOCALAPPDATA', root);
     const cmd = getDispatchCommand('stop', 'qoder');
     expect(cmd).toBe(
-      '"' + exe.split(path.sep).join('/') + '" -lc "teamai hook-dispatch stop --tool qoder 2>/dev/null" || true',
+      '"' + exe.split(path.sep).join('/') + '" -c "teamai hook-dispatch stop --tool qoder 2>/dev/null" || true',
     );
   });
 
-  it('Windows keeps bare bash when Git Bash cannot be found', () => {
+  it('Windows keeps bare bash without login flag when Git Bash cannot be found', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-gitbash-empty-'));
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
     vi.stubEnv('HOME', root);
@@ -116,7 +116,7 @@ describe('getDispatchCommand shell resolution', () => {
     // records InstallPath under a freshly-created temp dir, so the locator
     // exhausts every source and the command must degrade to bare `bash`.
     expect(getDispatchCommand('stop', 'claude')).toBe(
-      'bash -lc "teamai hook-dispatch stop --tool claude 2>/dev/null" || true',
+      'bash -c "teamai hook-dispatch stop --tool claude 2>/dev/null" || true',
     );
   });
 });
@@ -330,12 +330,13 @@ describe('Cursor hook command on Windows PowerShell', () => {
     expect(commands.length).toBeGreaterThan(0);
     for (const command of commands) {
       expect(command).toMatch(
-        new RegExp(`^& "${bashExe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" -lc "teamai hook-dispatch \\S+ --tool cursor(?: --matcher \\S+)? 2>/dev/null"; exit 0$`),
+        new RegExp(`^& "${bashExe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" -c "teamai hook-dispatch \\S+ --tool cursor(?: --matcher \\S+)? 2>/dev/null"; exit 0$`),
       );
       expect(command).not.toContain('||');
+      expect(command).not.toContain('-lc');
     }
     expect(parsed.hooks.beforeSubmitPrompt).toEqual([{
-      command: `& "${bashExe}" -lc "teamai hook-dispatch prompt-submit --tool cursor 2>/dev/null"; exit 0`,
+      command: `& "${bashExe}" -c "teamai hook-dispatch prompt-submit --tool cursor 2>/dev/null"; exit 0`,
       timeout: 10,
     }]);
     // One entry per tool call, the wildcard's timeout included: the TodoWrite one of its own retired (#1788).
@@ -394,7 +395,7 @@ describe('Cursor hook command on Windows PowerShell', () => {
     // The legacy TodoWrite entry goes with the rest, and none takes its place (#1788).
     expect(parsed.hooks.postToolUse).toHaveLength(1);
     expect(parsed.hooks.beforeSubmitPrompt[0].command).toBe(
-      `& "${bashExe}" -lc "teamai hook-dispatch prompt-submit --tool cursor 2>/dev/null"; exit 0`,
+      `& "${bashExe}" -c "teamai hook-dispatch prompt-submit --tool cursor 2>/dev/null"; exit 0`,
     );
     expect(cursorCommands(parsed).some((command) => command.includes('||'))).toBe(false);
     expect(await getHookStatus(hooksPath, { tool: 'cursor', from: 'version' })).toBe('installed');

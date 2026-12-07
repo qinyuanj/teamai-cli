@@ -274,4 +274,18 @@ describe('builtinHookForm', () => {
     expect(unwaited.map(({ async: _async, ...def }) => def)).toEqual(builtinHookDefs('codex'));
     expect(recognisedBuiltinHookDefs('codex')).toEqual(expect.arrayContaining([...builtinHookDefs('codex'), ...unwaited]));
   });
+
+  it('recognises legacy -lc Windows entries alongside the non-login -c form', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    _resetShellCache();
+
+    const current = builtinHookDefs('claude');
+    const recognised = recognisedBuiltinHookDefs('claude').map((def) => def.command);
+
+    for (const def of current) {
+      expect(def.command).toContain(' -c "');
+      expect(recognised).toContain(def.command);
+      expect(recognised).toContain(def.command.replace(' -c "', ' -lc "'));
+    }
+  });
 });

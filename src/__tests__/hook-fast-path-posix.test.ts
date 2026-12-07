@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { LAUNCHED_BY_ENV, LOGIN_DEFERRED_ENV, runLoginDeferredHook } from '../hook-fast-path.js';
+import { LAUNCHED_BY_ENV, LOGIN_DEFERRED_ENV, LOGIN_REENTRY_ENV, runLoginDeferredHook } from '../hook-fast-path.js';
 
 const READ = ['hook-dispatch', 'post-tool-use', '--tool', 'claude'];
 const PROMPT = ['hook-dispatch', 'prompt-submit', '--tool', 'claude'];
@@ -70,12 +70,15 @@ describe('runLoginDeferredHook', () => {
     expect(await bashCall(false)).toBeNull();
   });
 
-  it.each([
-    { name: 'an argv the fast path never takes', argv: SESSION_START, platform: 'darwin' as const },
-    { name: 'any hook on Windows', argv: READ, platform: 'win32' as const },
-  ])('hands $name to a login shell in the foreground, without the marker, and returns its status', async ({ argv, platform }) => {
-    expect(await runLoginDeferredHook(argv, { env: marked(), platform, stdin: never })).toBe(7);
-    expect(await bashCall(false)).toEqual({ argv: [...LOGIN, ...argv], marker: 'unset', path: base.PATH, stdin: null });
+  it('hands an argv the fast path never takes to a login shell in the foreground, without the marker, and returns its status', async () => {
+    expect(await runLoginDeferredHook(SESSION_START, { env: marked(), platform: 'darwin', stdin: never })).toBe(7);
+    expect(await bashCall(false)).toEqual({ argv: [...LOGIN, ...SESSION_START], marker: 'unset', path: base.PATH, stdin: null });
+  });
+
+  it('never spawns a login bash on Windows or when the re-entry guard is already set', async () => {
+    expect(await runLoginDeferredHook(READ, { env: marked(), platform: 'win32', stdin: never })).toBeNull();
+    expect(await runLoginDeferredHook(SESSION_START, { env: marked({ [LOGIN_REENTRY_ENV]: '1' }), platform: 'darwin', stdin: never })).toBeNull();
+    expect(await bashCall(false)).toBeNull();
   });
 
   it('returns 127 when no bash is on PATH', async () => {

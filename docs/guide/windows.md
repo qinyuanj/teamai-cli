@@ -15,7 +15,7 @@ teamai doctor                       # every installed tool should report healthy
 teamai hooks list                   # the built-in hook set per tool
 
 # run one hook by hand; exit code 0 means the dispatch works
-& "C:\Program Files\Git\bin\bash.exe" -lc "teamai hook-dispatch session-start --tool claude 2>/dev/null"; $LASTEXITCODE
+& "C:\Program Files\Git\bin\bash.exe" -c "teamai hook-dispatch session-start --tool claude 2>/dev/null"; $LASTEXITCODE
 ```
 
 What each event does is in [Core Harness](sharing.md#hooks).
