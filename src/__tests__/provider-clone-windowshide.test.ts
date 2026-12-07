@@ -29,6 +29,7 @@ vi.mock('../providers/tgit/rest-auth.js', () => ({
 }));
 
 import { cnbRepoClone } from '../providers/cnb/cnb-cli.js';
+import { giteaRepoClone } from '../providers/gitea/gitea-api.js';
 import { ghRepoClone } from '../providers/github/gh-cli.js';
 import { gitcodeRepoClone } from '../providers/gitcode/gitcode-api.js';
 import { gitlabRepoClone } from '../providers/gitlab/gitlab-api.js';
@@ -45,6 +46,9 @@ beforeEach(() => {
   process.env.GITHUB_TOKEN = 'test-token';
   process.env.GITLAB_TOKEN = 'test-token';
   process.env.GITCODE_TOKEN = 'test-token';
+  process.env.GITEA_URL = 'https://gitea.example.com';
+  process.env.GITEA_TOKEN = 'test-token';
+  delete process.env.GITEA_USER;
   // Deliberately unset: the no-token CNB path is the one that also writes the
   // local credential helper, so it exercises two git launches instead of one.
   delete process.env.CNB_TOKEN;
@@ -62,6 +66,8 @@ describe('provider clone: git child launches hide the console window', () => {
     // list for github.com, then add ours — so it launches git three times.
     ['ghRepoClone', () => ghRepoClone('owner/repo', 'D:/tmp/e2e-gh'), 3],
     ['gitlabRepoClone', () => gitlabRepoClone('owner/repo', 'D:/tmp/e2e-gl'), 1],
+    // With a token, Gitea also persists its credential helper (reset, then add).
+    ['giteaRepoClone', () => giteaRepoClone('owner/repo', 'D:/tmp/e2e-gitea'), 3],
     ['gitcodeRepoClone', () => gitcodeRepoClone('owner/repo', 'D:/tmp/e2e-gc'), 1],
     ['cnbRepoClone', () => cnbRepoClone('owner/repo', 'D:/tmp/e2e-cnb'), 2],
     ['gfRepoClone', () => gfRepoClone('owner/repo', 'D:/tmp/e2e-gf'), 1],

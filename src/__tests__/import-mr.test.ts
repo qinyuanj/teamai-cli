@@ -26,6 +26,20 @@ describe('a pull request on the GitHub Enterprise server GITHUB_SERVER_URL names
   });
 });
 
+describe('a pull request on the configured Gitea instance', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('reaches the Gitea fetcher and fails on the missing token instead of Unsupported MR URL', async () => {
+    vi.stubEnv('GITEA_URL', 'https://gitea.example.com');
+    vi.stubEnv('GITEA_TOKEN', '');
+    vi.stubEnv('GITEA_ACCESS_TOKEN', '');
+    vi.stubEnv('GITEA_PAT', '');
+    const url = 'https://gitea.example.com/acme/app/pulls/7';
+
+    await expect(fetchMR(url, {})).rejects.toThrow('GITEA_TOKEN is not set.');
+  });
+});
+
 describe('parseLearningDraft', () => {
   it('parses well-formed frontmatter', () => {
     const raw = '---\ntitle: "Hello"\ntags: [a, b]\n---\n\n# Body\n';
