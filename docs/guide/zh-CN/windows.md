@@ -15,7 +15,7 @@ teamai doctor                       # 每个已安装工具的钩子都应报告
 teamai hooks list                   # 各工具的内置钩子集合
 
 # 手动跑一个钩子；退出码 0 表示派发正常
-& "C:\Program Files\Git\bin\bash.exe" -lc "teamai hook-dispatch session-start --tool claude 2>/dev/null"; $LASTEXITCODE
+& "C:\Program Files\Git\bin\bash.exe" -c "teamai hook-dispatch session-start --tool claude 2>/dev/null"; $LASTEXITCODE
 ```
 
 每个事件做什么，见[基础 Harness](sharing.md#hooks)。
