@@ -11,7 +11,9 @@ flowchart TD
     pull([teamai pull, for each tool]) --> on{Recall on?}
     on -- no --> gone([Writes nothing, and removes the copies it wrote])
     on -- yes --> src["The team's files when pull accepts the team repo's rules/teamai-recall/, else teamai's"]
-    src --> rule{language: en?}
+    src --> skipRule{Writes a separate teamai-recall rule file?}
+    skipRule -- no --> skipped(["agy: only the block below; an unedited earlier teamai-recall copy is removed"])
+    skipRule -- yes --> rule{language: en?}
     rule -- yes --> r1["RULE.en.md, as the tool's rules/teamai-recall"]
     rule -- no --> r2["RULE.md, as the tool's rules/teamai-recall"]
     src --> sub{The tool has the teamai-recall subagent?}
@@ -25,12 +27,12 @@ flowchart TD
     classDef skip fill:#6b6b6b,stroke:#4a4a4a,color:#fff;
     class r1,r2,b1,b2 file;
     class h1,h2 out;
-    class gone skip;
+    class gone,skipped skip;
 ```
 
 | File | Pull writes it |
 |---|---|
-| `RULE*.md` | To each tool's rules directory, as `teamai-recall<ext>` |
+| `RULE*.md` | To each tool's rules directory, as `teamai-recall<ext>`. agy (user and project) skips this file: recall comes only from the block below, and pull removes an unedited copy an earlier release wrote |
 | `block*.md` | Into the instruction file, between the block markers and a `DO NOT EDIT` line |
 | `README*.md` | Never |
 
