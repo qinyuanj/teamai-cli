@@ -1042,6 +1042,9 @@ describe('OpenCode instructions ownership (#945)', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+describe('agy project instructions (#945)', () => {
 
   it('omits blocks already in a retained project AGENTS.md from agy teamai-context.md, and restores them once AGENTS.md is cleared or retiring', async () => {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-agy-dedup-')));

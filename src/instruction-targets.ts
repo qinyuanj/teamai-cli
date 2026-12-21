@@ -61,6 +61,15 @@ const CULTURE: MarkerPair = [TEAMAI_CULTURE_START, TEAMAI_CULTURE_END, 'culture'
 const CLAUDEMD: MarkerPair = [TEAMAI_CLAUDEMD_START, TEAMAI_CLAUDEMD_END, 'claudemd'];
 const RECALL: MarkerPair = [TEAMAI_RECALL_RULES_START, TEAMAI_RECALL_RULES_END, 'recall'];
 
+type NativeBlock = 'culture' | 'claudemd' | 'recall';
+
+const NATIVE_BLOCKS: readonly (readonly [MarkerPair, NativeBlock])[] = [[CULTURE, 'culture'], [CLAUDEMD, 'claudemd'], [RECALL, 'recall']];
+
+/** The teamai managed blocks whose markers appear in native project instructions. */
+function nativeBlocksIn(content: string): NativeBlock[] {
+  return NATIVE_BLOCKS.flatMap(([[start, end], name]) => (content.includes(start) || content.includes(end) ? [name] : []));
+}
+
 /**
  * The rules block releases before per-file rules wrote into instruction files.
  * Hermes still writes it live in SOUL.md, which is only ever a target here,
@@ -97,7 +106,7 @@ export interface InstructionTarget {
   header?: string;
   owned?: boolean;
   /** Managed blocks already supplied by a retained native `AGENTS.md` that every tool on this target loads. */
-  nativeBlocks?: readonly ('culture' | 'claudemd' | 'recall')[];
+  nativeBlocks?: readonly NativeBlock[];
   /** When another active target writes project `AGENTS.md` in this pull: whether that target takes `blocks.recall` (`true`) or `blocks.directRecall` (`false`). */
   nativeTargetRecall?: boolean;
 }
@@ -183,11 +192,13 @@ export async function instructionHookTextFor(teamConfig: TeamaiConfig, localConf
 
     // Native context still supplies each retained block. Do not add a second
     // member selection while another writer's replacement holds cleanup back.
-    if (native.includes(CULTURE[0]) || native.includes(CULTURE[1])) blocks.culture = null;
+    const present = new Set(nativeBlocksIn(native));
 
-    if (native.includes(CLAUDEMD[0]) || native.includes(CLAUDEMD[1])) blocks.claudemd = null;
+    if (present.has('culture')) blocks.culture = null;
 
-    if (native.includes(RECALL[0]) || native.includes(RECALL[1])) blocks.recall = blocks.directRecall = null;
+    if (present.has('claudemd')) blocks.claudemd = null;
+
+    if (present.has('recall')) blocks.recall = blocks.directRecall = null;
   }
 
   return instructionHookText(blocks, await hasRecallAgent(tool, installOf(teamConfig, localConfig)));
@@ -490,15 +501,7 @@ export async function resolveInstructionTargets(
 
     if (nativeTarget !== undefined || !stale.some((file) => file.path === nativePath)) {
       const native = await readFileSafe(nativePath) ?? '';
-      const present: Array<'culture' | 'claudemd' | 'recall'> = [];
-
-      if (native) {
-        if (native.includes(CULTURE[0]) || native.includes(CULTURE[1])) present.push('culture');
-
-        if (native.includes(CLAUDEMD[0]) || native.includes(CLAUDEMD[1])) present.push('claudemd');
-
-        if (native.includes(RECALL[0]) || native.includes(RECALL[1])) present.push('recall');
-      }
+      const present = nativeBlocksIn(native);
 
       if (nativeTarget !== undefined || present.length > 0) {
         for (const target of targets.values()) {
