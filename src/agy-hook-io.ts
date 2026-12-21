@@ -23,20 +23,40 @@ const CLAUDE_EVENT = new Map([
   ['stop', 'Stop'],
 ]);
 
-/** agy's tool names, as Claude Code names the same tool. */
+/** agy's tool names, as Claude Code names the same tool (inbound hooks and transcripts). */
 const CLAUDE_TOOL = new Map([
   ['run_command', 'Bash'],
   ['view_file', 'Read'],
   ['read_file', 'Read'],
   ['write_to_file', 'Write'],
+  ['write_file', 'Write'],
   ['replace_file_content', 'Edit'],
   ['multi_replace_file_content', 'Edit'],
+  ['edit_file', 'Edit'],
   ['grep_search', 'Grep'],
   ['find_by_name', 'Glob'],
   ['list_dir', 'LS'],
   ['read_url_content', 'WebFetch'],
   ['search_web', 'WebSearch'],
   ['invoke_subagent', 'Task'],
+]);
+
+/**
+ * Canonical 1-to-1 agy tool name for each Claude Code tool (outbound agent `tools:` frontmatter).
+ * agy 1.5.x aliases legacy names like `view_file` onto `read_file` and fails executor construction
+ * when both appear in one agent's tool list.
+ */
+const AGY_TOOL = new Map([
+  ['Bash', 'run_command'],
+  ['Read', 'read_file'],
+  ['Write', 'write_file'],
+  ['Edit', 'edit_file'],
+  ['Grep', 'grep_search'],
+  ['Glob', 'find_by_name'],
+  ['LS', 'list_dir'],
+  ['WebFetch', 'read_url_content'],
+  ['WebSearch', 'search_web'],
+  ['Task', 'invoke_subagent'],
 ]);
 
 /** An agent's tool list as YAML wrote it: an array, or one comma-separated string; anything else lists none. */
@@ -46,14 +66,18 @@ const AgentToolListSchema = z.union([
 ]).catch([]);
 
 /**
- * agy's names for the Claude Code tools an agent lists, each once, in order; a
- * tool agy has none for is left out. A list arrives as YAML wrote it: an array,
- * or one comma-separated string (`tools: Bash, Read`).
+ * agy's canonical tool names for the Claude Code tools an agent lists, each once,
+ * in order; a tool agy has none for is left out. A list arrives as YAML wrote it:
+ * an array, or one comma-separated string (`tools: Bash, Read`).
  */
 export function agyToolsFor(claudeTools: JsonValue | undefined): string[] {
   const names = AgentToolListSchema.parse(claudeTools);
 
-  const agy = names.flatMap((name) => [...CLAUDE_TOOL].flatMap(([tool, claude]) => (claude === name ? [tool] : [])));
+  const agy = names.flatMap((name) => {
+    const tool = AGY_TOOL.get(name);
+
+    return tool === undefined ? [] : [tool];
+  });
 
   return [...new Set(agy)];
 }

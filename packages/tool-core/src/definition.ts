@@ -163,7 +163,14 @@ export type Activation =
   | { readonly key: 'instructions'; readonly in: 'project'; readonly path: string };
 
 /** One file per rule in the scope's configured rules directory, rendered by its rules format or copied verbatim. */
-export type RulesDir<R> = { readonly channel: 'dir'; readonly format: RuleFormatId | 'verbatim'; readonly reads: Reads<R>; readonly activation?: Activation };
+export type RulesDir<R> = {
+  readonly channel: 'dir';
+  readonly format: RuleFormatId | 'verbatim';
+  readonly reads: Reads<R>;
+  readonly activation?: Activation;
+  /** The tool's blocks file already carries the recall instructions in the same always-on rules context, so pull skips the separate `teamai-recall` rule file. */
+  readonly skipBuiltinRecallRule?: true;
+};
 
 /** The team rules as one block in the tool's blocks file for the scope; `label` names that file in doctor. */
 export type RulesInline = { readonly channel: 'inline'; readonly label: string };
@@ -194,6 +201,8 @@ export type BlocksTarget<R> = {
   readonly activation?: Activation;
   /** A surface of the tool reads no agents from the scope's agents directory, so the recall block tells it to run `teamai recall` itself. */
   readonly noRecallAgent?: true;
+  /** The tool natively loads the project's `AGENTS.md` alongside this blocks file, so managed blocks still in a retained `AGENTS.md` are omitted here. */
+  readonly readsNativeAgentsMd?: true;
   readonly reads: Reads<R>;
 };
 
