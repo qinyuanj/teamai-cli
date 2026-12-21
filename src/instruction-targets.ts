@@ -6,7 +6,7 @@ import { pathExists, readFileSafe, readJsonObject, remove, writeFile } from './u
 import { getUserHome } from '@teamai/shared/home';
 import { isCodexTool } from './utils/tool-names.js';
 import { type BlocksHeader, type ChannelProbe, type RunTime } from '@teamai/tool-core/definition';
-import { channelsOf, TOOL_ORDER } from './tool-registry.js';
+import { channelsOf, readsNativeAgentsMdInProject, TOOL_ORDER } from './tool-registry.js';
 import { hookAdapterDir, hookSettingsFile, installOf, locate, ownOf, writable, type FilePlace, type Gate, type Install } from './locate.js';
 import {
   opencodeContextReference, opencodeV1ClaudeFile, readOpencodeInstructionList, reconcileOpencodeInstructions,
@@ -96,6 +96,10 @@ export interface InstructionTarget {
   recall: boolean;
   header?: string;
   owned?: boolean;
+  /** Managed blocks already supplied by a retained native `AGENTS.md` that every tool on this target loads. */
+  nativeBlocks?: readonly ('culture' | 'claudemd' | 'recall')[];
+  /** When another active target writes project `AGENTS.md` in this pull: whether that target takes `blocks.recall` (`true`) or `blocks.directRecall` (`false`). */
+  nativeTargetRecall?: boolean;
 }
 
 /** An installed, non-excluded tool that gets this scope's blocks from its session hook or extension. */
@@ -476,6 +480,38 @@ export async function resolveInstructionTargets(
   }
 
   const stale = [...retired.values()].filter((t) => !current.has(t.path) && !inUse.has(t.path));
+
+  // When a project retains AGENTS.md with teamai blocks (e.g. excluded tools keep it out of `stale`) or another
+  // active target writes AGENTS.md in this pull, tools that natively load AGENTS.md beside their rules-dir blocks
+  // file omit those blocks on the first pull as well as subsequent ones.
+  if (install.scope === 'project') {
+    const nativePath = path.join(install.projectRoot, 'AGENTS.md');
+    const nativeTarget = targets.get(nativePath);
+
+    if (nativeTarget !== undefined || !stale.some((file) => file.path === nativePath)) {
+      const native = await readFileSafe(nativePath) ?? '';
+      const present: Array<'culture' | 'claudemd' | 'recall'> = [];
+
+      if (native) {
+        if (native.includes(CULTURE[0]) || native.includes(CULTURE[1])) present.push('culture');
+
+        if (native.includes(CLAUDEMD[0]) || native.includes(CLAUDEMD[1])) present.push('claudemd');
+
+        if (native.includes(RECALL[0]) || native.includes(RECALL[1])) present.push('recall');
+      }
+
+      if (nativeTarget !== undefined || present.length > 0) {
+        for (const target of targets.values()) {
+          if (target.path !== nativePath && target.tools.length > 0 && target.tools.every(readsNativeAgentsMdInProject)) {
+            if (present.length > 0) target.nativeBlocks = present;
+
+            if (nativeTarget !== undefined) target.nativeTargetRecall = nativeTarget.recall;
+          }
+        }
+      }
+    }
+  }
+
   const opencode = [...targets.values()].find((target) => target.tools.includes('opencode'));
 
   if (install.scope !== 'user' || opencode === undefined) return { targets: [...targets.values()], hooks, stale, opencodeFallback: null, opencodeFallbackStale: false };
@@ -831,13 +867,26 @@ export async function planInstructionFiles(
 
   for (const target of targets) {
     const edits: Array<readonly [MarkerPair, string | null]> = [];
+    const suppressed = new Set(target.nativeBlocks ?? []);
+    const hasNativeTarget = target.nativeTargetRecall !== undefined;
 
-    if (blocks.culture !== undefined) edits.push([CULTURE, blocks.culture]);
+    const nativeRecall = target.nativeTargetRecall === undefined ? undefined
+      : target.nativeTargetRecall ? blocks.recall : blocks.directRecall;
 
-    if (blocks.claudemd !== undefined) edits.push([CLAUDEMD, blocks.claudemd]);
+    if (blocks.culture !== undefined) {
+      edits.push([CULTURE, suppressed.has('culture') || (hasNativeTarget && blocks.culture !== null) ? null : blocks.culture]);
+    }
+
+    if (blocks.claudemd !== undefined) {
+      edits.push([CLAUDEMD, suppressed.has('claudemd') || (hasNativeTarget && blocks.claudemd !== null) ? null : blocks.claudemd]);
+    }
+
     const recall = target.recall ? blocks.recall : blocks.directRecall;
 
-    if (recall !== undefined) edits.push([RECALL, recall]);
+    if (recall !== undefined) {
+      edits.push([RECALL, suppressed.has('recall') || (nativeRecall !== undefined && nativeRecall !== null) ? null : recall]);
+    }
+
     const before = warnings.length;
     const change = await planFile(target, edits, 'write', warnings);
 

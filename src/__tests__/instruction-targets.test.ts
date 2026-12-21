@@ -30,10 +30,13 @@ import {
   TEAMAI_CLAUDEMD_START,
   TEAMAI_CULTURE_END,
   TEAMAI_CULTURE_START,
+  TEAMAI_RECALL_RULES_END,
+  TEAMAI_RECALL_RULES_START,
 } from '../types.js';
 
 const culture = (text: string) => `${TEAMAI_CULTURE_START}\n${text}\n${TEAMAI_CULTURE_END}`;
 const claudemd = (text: string) => `${TEAMAI_CLAUDEMD_START}\n${text}\n${TEAMAI_CLAUDEMD_END}`;
+const recallBlock = (text: string) => `${TEAMAI_RECALL_RULES_START}\n${text}\n${TEAMAI_RECALL_RULES_END}`;
 
 it('delivers Pi user blocks and rules to the override Pi actually reads', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-pi-override-'));
@@ -1036,6 +1039,117 @@ describe('OpenCode instructions ownership (#945)', () => {
       expect((await loadStateForScope(localConfig)).opencodeContextEntries).toEqual([]);
     } finally {
       process.env.HOME = prevHome;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('omits blocks already in a retained project AGENTS.md from agy teamai-context.md, and restores them once AGENTS.md is cleared or retiring', async () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-agy-dedup-')));
+    const home = path.join(root, 'home');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    try {
+      fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+      const projectRoot = path.join(root, 'project');
+      const contextFile = path.join(projectRoot, '.agents', 'rules', 'teamai-context.md');
+      fs.mkdirSync(path.dirname(contextFile), { recursive: true });
+      const agentsMd = path.join(projectRoot, 'AGENTS.md');
+      fs.writeFileSync(agentsMd, `# Project\n\n${recallBlock('existing recall')}\n`);
+      // Seed an earlier 0.30.0 teamai-context.md carrying both culture and duplicate recall.
+      fs.writeFileSync(contextFile, `---\ntrigger: always_on\n---\n\n${culture('Ship small PRs.')}\n\n${recallBlock('dup recall')}\n`);
+
+      const teamConfig = TeamaiConfigSchema.parse({ team: 't', repo: 'https://example.invalid/t.git' });
+      const agyOnly = {
+        repo: { localPath: path.join(root, 'repo'), remote: 'https://example.invalid/t.git' },
+        username: 'u', additionalRoles: [], scope: 'project', projectRoot, enabledAgents: ['agy'],
+      } as unknown as LocalConfig;
+
+      // With enabledAgents: ['agy'], AGENTS.md is retained (not stale), so recall is stripped from teamai-context.md while culture stays.
+      const resolved = await resolveInstructionTargets(teamConfig, agyOnly);
+      expect(resolved.stale.map((t) => t.path)).not.toContain(agentsMd);
+      const plan = await planInstructionFiles(resolved.targets, { culture: culture('Ship small PRs.'), recall: recallBlock('new recall'), directRecall: recallBlock('direct') });
+      await applyInstructionPlan(plan, { dryRun: false });
+      const after = fs.readFileSync(contextFile, 'utf8');
+      expect(after).toContain('Ship small PRs.');
+      expect(after).not.toContain(TEAMAI_RECALL_RULES_START);
+
+      // When only recall was in teamai-context.md and AGENTS.md supplies it, the owned file is removed.
+      const removePlan = await planInstructionFiles(resolved.targets, { culture: null, claudemd: null, recall: recallBlock('new recall'), directRecall: recallBlock('direct') });
+      await applyInstructionPlan(removePlan, { dryRun: false });
+      expect(fs.existsSync(contextFile)).toBe(false);
+
+      // When AGENTS.md IS stale (all tools enabled, so pull will strip AGENTS.md), agy's teamai-context.md keeps the recall block.
+      const allEnabled = {
+        repo: { localPath: path.join(root, 'repo'), remote: 'https://example.invalid/t.git' },
+        username: 'u', additionalRoles: [], scope: 'project', projectRoot,
+      } as unknown as LocalConfig;
+      const retiring = await resolveInstructionTargets(teamConfig, allEnabled);
+      expect(retiring.stale.map((t) => t.path)).toContain(agentsMd);
+      const keepPlan = await planInstructionFiles(retiring.targets, { culture: null, claudemd: null, recall: recallBlock('new recall'), directRecall: recallBlock('direct') });
+      await applyInstructionPlan(keepPlan, { dryRun: false });
+      expect(fs.readFileSync(contextFile, 'utf8')).toContain('new recall');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('omits blocks from agy teamai-context.md on the first pull when another active target writes project AGENTS.md', async () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-agy-first-pull-')));
+    const home = path.join(root, 'home');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    try {
+      fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+      const projectRoot = path.join(root, 'project');
+      fs.mkdirSync(path.join(projectRoot, '.custom', 'skills'), { recursive: true });
+      const agentsMd = path.join(projectRoot, 'AGENTS.md');
+      const contextFile = path.join(projectRoot, '.agents', 'rules', 'teamai-context.md');
+
+      // Custom tool targets project AGENTS.md directly (no agents dir -> directRecall), alongside agy (has recall agent).
+      const teamConfig = TeamaiConfigSchema.parse({
+        team: 't',
+        repo: 'https://example.invalid/t.git',
+        toolPaths: {
+          custom: { skills: '.custom/skills', claudemd: 'AGENTS.md' },
+        },
+      });
+      const localConfig = {
+        repo: { localPath: path.join(root, 'repo'), remote: 'https://example.invalid/t.git' },
+        username: 'u', additionalRoles: [], scope: 'project', projectRoot, enabledAgents: ['agy', 'custom'],
+      } as unknown as LocalConfig;
+
+      // Fresh repo: AGENTS.md does not exist on disk yet.
+      expect(fs.existsSync(agentsMd)).toBe(false);
+      const resolved = await resolveInstructionTargets(teamConfig, localConfig);
+      expect(resolved.targets.map((t) => t.path)).toContain(agentsMd);
+      expect(resolved.targets.map((t) => t.path)).toContain(contextFile);
+
+      // When only subagent `recall` is supplied (no `directRecall`), AGENTS.md receives no recall block, so agy keeps its own recall.
+      const recallOnlyPlan = await planInstructionFiles(resolved.targets, { recall: recallBlock('subagent recall') });
+      expect(recallOnlyPlan.changes.find((c) => c.path === contextFile)?.content).toContain('subagent recall');
+
+      // Normal pull supplies culture + both recall variants: AGENTS.md receives them, and agy teamai-context.md is NOT created on Pull #1.
+      const pull1 = await planInstructionFiles(resolved.targets, {
+        culture: culture('Ship small PRs.'),
+        recall: recallBlock('subagent recall'),
+        directRecall: recallBlock('direct recall'),
+      });
+      await applyInstructionPlan(pull1, { dryRun: false });
+      expect(fs.readFileSync(agentsMd, 'utf8')).toContain('Ship small PRs.');
+      expect(fs.readFileSync(agentsMd, 'utf8')).toContain('direct recall');
+      expect(fs.existsSync(contextFile)).toBe(false);
+
+      // Pull #2 plans zero changes (1st run == 2nd run).
+      const resolved2 = await resolveInstructionTargets(teamConfig, localConfig);
+      const pull2 = await planInstructionFiles(resolved2.targets, {
+        culture: culture('Ship small PRs.'),
+        recall: recallBlock('subagent recall'),
+        directRecall: recallBlock('direct recall'),
+      });
+      expect(pull2.changes).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
