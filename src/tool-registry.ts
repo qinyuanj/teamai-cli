@@ -262,6 +262,20 @@ export function ruleFormatIdOf(tool: string): RuleFormatId | 'verbatim' {
   return 'verbatim';
 }
 
+/** Whether `tool` in `scope` skips the separate `teamai-recall` rule file because its blocks file already delivers recall into the same always-on rules context. */
+export function skipsBuiltinRecallRule(tool: string, scope: 'user' | 'project'): boolean {
+  const channel = channelsOf(tool).rules[scope];
+
+  return channel instanceof Object && channel.channel === 'dir' && channel.skipBuiltinRecallRule === true;
+}
+
+/** Whether `tool`'s project blocks file is loaded alongside the project's native `AGENTS.md`. */
+export function readsNativeAgentsMdInProject(tool: string): boolean {
+  const channel = channelsOf(tool).blocks.project;
+
+  return channel instanceof Object && channel.channel === 'file' && channel.readsNativeAgentsMd === true;
+}
+
 /** How a project's team rules reach `tool` at run time, if they do. */
 export function runTimeRulesOf(tool: string): RunTimeVia | null {
   const { project } = channelsOf(tool).rules;

@@ -6,7 +6,7 @@ import { pathExists, readFileSafe, readJsonObject, remove, writeFile } from './u
 import { getUserHome } from '@teamai/shared/home';
 import { isCodexTool } from './utils/tool-names.js';
 import { type BlocksHeader, type ChannelProbe, type RunTime } from '@teamai/tool-core/definition';
-import { channelsOf, TOOL_ORDER } from './tool-registry.js';
+import { channelsOf, readsNativeAgentsMdInProject, TOOL_ORDER } from './tool-registry.js';
 import { hookAdapterDir, hookSettingsFile, installOf, locate, ownOf, writable, type FilePlace, type Gate, type Install } from './locate.js';
 import {
   opencodeContextReference, opencodeV1ClaudeFile, readOpencodeInstructionList, reconcileOpencodeInstructions,
@@ -61,6 +61,15 @@ const CULTURE: MarkerPair = [TEAMAI_CULTURE_START, TEAMAI_CULTURE_END, 'culture'
 const CLAUDEMD: MarkerPair = [TEAMAI_CLAUDEMD_START, TEAMAI_CLAUDEMD_END, 'claudemd'];
 const RECALL: MarkerPair = [TEAMAI_RECALL_RULES_START, TEAMAI_RECALL_RULES_END, 'recall'];
 
+type NativeBlock = 'culture' | 'claudemd' | 'recall';
+
+const NATIVE_BLOCKS: readonly (readonly [MarkerPair, NativeBlock])[] = [[CULTURE, 'culture'], [CLAUDEMD, 'claudemd'], [RECALL, 'recall']];
+
+/** The teamai managed blocks whose markers appear in native project instructions. */
+function nativeBlocksIn(content: string): NativeBlock[] {
+  return NATIVE_BLOCKS.flatMap(([[start, end], name]) => (content.includes(start) || content.includes(end) ? [name] : []));
+}
+
 /**
  * The rules block releases before per-file rules wrote into instruction files.
  * Hermes still writes it live in SOUL.md, which is only ever a target here,
@@ -96,6 +105,10 @@ export interface InstructionTarget {
   recall: boolean;
   header?: string;
   owned?: boolean;
+  /** Managed blocks already supplied by a retained native `AGENTS.md` that every tool on this target loads. */
+  nativeBlocks?: readonly NativeBlock[];
+  /** When another active target writes project `AGENTS.md` in this pull: whether that target takes `blocks.recall` (`true`) or `blocks.directRecall` (`false`). */
+  nativeTargetRecall?: boolean;
 }
 
 /** An installed, non-excluded tool that gets this scope's blocks from its session hook or extension. */
@@ -179,11 +192,13 @@ export async function instructionHookTextFor(teamConfig: TeamaiConfig, localConf
 
     // Native context still supplies each retained block. Do not add a second
     // member selection while another writer's replacement holds cleanup back.
-    if (native.includes(CULTURE[0]) || native.includes(CULTURE[1])) blocks.culture = null;
+    const present = new Set(nativeBlocksIn(native));
 
-    if (native.includes(CLAUDEMD[0]) || native.includes(CLAUDEMD[1])) blocks.claudemd = null;
+    if (present.has('culture')) blocks.culture = null;
 
-    if (native.includes(RECALL[0]) || native.includes(RECALL[1])) blocks.recall = blocks.directRecall = null;
+    if (present.has('claudemd')) blocks.claudemd = null;
+
+    if (present.has('recall')) blocks.recall = blocks.directRecall = null;
   }
 
   return instructionHookText(blocks, await hasRecallAgent(tool, installOf(teamConfig, localConfig)));
@@ -476,6 +491,30 @@ export async function resolveInstructionTargets(
   }
 
   const stale = [...retired.values()].filter((t) => !current.has(t.path) && !inUse.has(t.path));
+
+  // When a project retains AGENTS.md with teamai blocks (e.g. excluded tools keep it out of `stale`) or another
+  // active target writes AGENTS.md in this pull, tools that natively load AGENTS.md beside their rules-dir blocks
+  // file omit those blocks on the first pull as well as subsequent ones.
+  if (install.scope === 'project') {
+    const nativePath = path.join(install.projectRoot, 'AGENTS.md');
+    const nativeTarget = targets.get(nativePath);
+
+    if (nativeTarget !== undefined || !stale.some((file) => file.path === nativePath)) {
+      const native = await readFileSafe(nativePath) ?? '';
+      const present = nativeBlocksIn(native);
+
+      if (nativeTarget !== undefined || present.length > 0) {
+        for (const target of targets.values()) {
+          if (target.path !== nativePath && target.tools.length > 0 && target.tools.every(readsNativeAgentsMdInProject)) {
+            if (present.length > 0) target.nativeBlocks = present;
+
+            if (nativeTarget !== undefined) target.nativeTargetRecall = nativeTarget.recall;
+          }
+        }
+      }
+    }
+  }
+
   const opencode = [...targets.values()].find((target) => target.tools.includes('opencode'));
 
   if (install.scope !== 'user' || opencode === undefined) return { targets: [...targets.values()], hooks, stale, opencodeFallback: null, opencodeFallbackStale: false };
@@ -831,13 +870,26 @@ export async function planInstructionFiles(
 
   for (const target of targets) {
     const edits: Array<readonly [MarkerPair, string | null]> = [];
+    const suppressed = new Set(target.nativeBlocks ?? []);
+    const hasNativeTarget = target.nativeTargetRecall !== undefined;
 
-    if (blocks.culture !== undefined) edits.push([CULTURE, blocks.culture]);
+    const nativeRecall = target.nativeTargetRecall === undefined ? undefined
+      : target.nativeTargetRecall ? blocks.recall : blocks.directRecall;
 
-    if (blocks.claudemd !== undefined) edits.push([CLAUDEMD, blocks.claudemd]);
+    if (blocks.culture !== undefined) {
+      edits.push([CULTURE, suppressed.has('culture') || (hasNativeTarget && blocks.culture !== null) ? null : blocks.culture]);
+    }
+
+    if (blocks.claudemd !== undefined) {
+      edits.push([CLAUDEMD, suppressed.has('claudemd') || (hasNativeTarget && blocks.claudemd !== null) ? null : blocks.claudemd]);
+    }
+
     const recall = target.recall ? blocks.recall : blocks.directRecall;
 
-    if (recall !== undefined) edits.push([RECALL, recall]);
+    if (recall !== undefined) {
+      edits.push([RECALL, suppressed.has('recall') || (nativeRecall !== undefined && nativeRecall !== null) ? null : recall]);
+    }
+
     const before = warnings.length;
     const change = await planFile(target, edits, 'write', warnings);
 

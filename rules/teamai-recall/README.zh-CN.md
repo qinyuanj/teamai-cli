@@ -11,7 +11,9 @@ flowchart TD
     pull(["teamai pull，对每个工具"]) --> on{"recall 开启？"}
     on -- 否 --> gone(["什么都不写，并删除它写过的副本"])
     on -- 是 --> src["pull 接受团队仓库的 rules/teamai-recall/ 时用团队的文件，否则用 teamai 的"]
-    src --> rule{"language: en？"}
+    src --> skipRule{"单独写 teamai-recall 规则文件？"}
+    skipRule -- 否 --> skipped(["agy：只走下面的块；旧版本写下的未编辑 teamai-recall 副本会被删除"])
+    skipRule -- 是 --> rule{"language: en？"}
     rule -- 是 --> r1["RULE.en.md，作为该工具的 rules/teamai-recall"]
     rule -- 否 --> r2["RULE.md，作为该工具的 rules/teamai-recall"]
     src --> sub{"该工具有 teamai-recall subagent？"}
@@ -25,12 +27,12 @@ flowchart TD
     classDef skip fill:#6b6b6b,stroke:#4a4a4a,color:#fff;
     class r1,r2,b1,b2 file;
     class h1,h2 out;
-    class gone skip;
+    class gone,skipped skip;
 ```
 
 | 文件 | pull 把它写到 |
 |---|---|
-| `RULE*.md` | 每个工具的 rules 目录，文件名为 `teamai-recall<ext>` |
+| `RULE*.md` | 每个工具的 rules 目录，文件名为 `teamai-recall<ext>`。agy（用户和项目）不写这个文件：recall 只通过下一行的块交付，pull 会删除旧版本写下的未编辑副本 |
 | `block*.md` | 指令文件里，放在块标记和一行 `DO NOT EDIT` 之间 |
 | `README*.md` | 从不写入 |
 

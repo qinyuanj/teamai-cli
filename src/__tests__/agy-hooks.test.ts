@@ -27,6 +27,14 @@ describe('agy hook payloads', () => {
       .toMatchObject({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rm -rf build' } });
     expect(agyHookPayload('post-tool-use', { ...COMMON, toolCall: { name: 'view_file', args: { AbsolutePath: '/work/shop/README.md', StartLine: 1 } } }))
       .toMatchObject({ tool_name: 'Read', tool_input: { file_path: '/work/shop/README.md' } });
+    expect(agyHookPayload('post-tool-use', { ...COMMON, toolCall: { name: 'write_file', args: { Path: '/work/shop/a.ts' } } }))
+      .toMatchObject({ tool_name: 'Write', tool_input: { file_path: '/work/shop/a.ts' } });
+    expect(agyHookPayload('post-tool-use', { ...COMMON, toolCall: { name: 'write_to_file', args: { TargetFile: '/work/shop/a.ts' } } }))
+      .toMatchObject({ tool_name: 'Write', tool_input: { file_path: '/work/shop/a.ts' } });
+    expect(agyHookPayload('post-tool-use', { ...COMMON, toolCall: { name: 'edit_file', args: { Path: '/work/shop/a.ts' } } }))
+      .toMatchObject({ tool_name: 'Edit', tool_input: { file_path: '/work/shop/a.ts' } });
+    expect(agyHookPayload('post-tool-use', { ...COMMON, toolCall: { name: 'replace_file_content', args: { TargetFile: '/work/shop/a.ts' } } }))
+      .toMatchObject({ tool_name: 'Edit', tool_input: { file_path: '/work/shop/a.ts' } });
   });
 
   // agy's PostToolUse carries no output, only `error`: empty when the call ran, the reason when it did not.

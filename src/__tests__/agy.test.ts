@@ -5,6 +5,8 @@ import path from 'node:path';
 import { renderForTool, reverseByTool } from '../resources/agent-format.js';
 import { ensureAgyPluginManifest, removeAgyPluginManifest } from '../resources/agy-plugin.js';
 import { renderRuleForTool } from '../resources/rule-format.js';
+import { shippedAgentRender } from '../builtin-agents.js';
+import { agyToolsFor } from '../agy-hook-io.js';
 
 describe('Antigravity CLI agents', () => {
   const spec = {
@@ -20,14 +22,20 @@ describe('Antigravity CLI agents', () => {
       .toBe('---\nname: reviewer\ndescription: Reviews a diff for bugs\nmodel: gemini-3.8-flash-high\n---\nReview the change.\n');
   });
 
-  // agy 1.4.8 gives a subagent with no `tools` no run_command, so teamai-recall (Bash, Read, Grep, Glob) could not run `teamai recall`.
-  it("lists agy's own names for the Claude tools the agent names, and leaves out those agy has none for", () => {
-    const recall = { ...spec, tools: ['Bash', 'Read', 'Grep', 'Glob', 'mcp__jira__search'] };
+  // agy 1.4.8 gives a subagent with no `tools` no run_command, and agy 1.5.x rejects duplicate aliases like view_file + read_file.
+  it("lists one canonical agy tool name per Claude tool, and leaves out those agy has none for", () => {
+    expect(agyToolsFor(['Read'])).toEqual(['read_file']);
+    expect(agyToolsFor(['Edit'])).toEqual(['edit_file']);
+    const recall = { ...spec, tools: ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'mcp__jira__search'] };
     expect(renderForTool(recall, 'agy').content).toBe([
       '---', 'name: reviewer', 'description: Reviews a diff for bugs',
-      'tools:', '  - run_command', '  - view_file', '  - read_file', '  - grep_search', '  - find_by_name',
+      'tools:', '  - run_command', '  - read_file', '  - write_file', '  - edit_file', '  - grep_search', '  - find_by_name',
       '---', 'Review the change.', '',
     ].join('\n'));
+
+    const shipped = shippedAgentRender('teamai-recall', 'agy', 'project')?.content ?? '';
+    expect(shipped).toContain('  - run_command\n  - read_file\n  - grep_search\n  - find_by_name\n');
+    expect(shipped).not.toContain('view_file');
   });
 
   it("pushes an agy file's own model and tools back as tool_extras.agy", () => {
