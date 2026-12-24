@@ -815,6 +815,37 @@ describe('hooksList', () => {
             'SessionStart  →  teamai hook-dispatch session-start --tool <tool>',
         ]);
     });
+
+    it('lists DSH native hooks from the shared readiness probe and applies builtin overrides', async () => {
+        const tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-hooks-list-dsh-'));
+        mockHome(tmp);
+        vi.stubEnv('DSH_HOME', path.join(tmp, '.dsh'));
+        await fse.ensureDir(path.join(tmp, '.dsh'));
+        mockedParseTeamHooks.mockResolvedValue(hooksYaml([], { disabled: ['Hook dispatch stop'] }));
+        mockedAutoDetectInit.mockResolvedValue({
+            localConfig: { ...mockLocalConfig, enabledAgents: ['dsh'] },
+            teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' } } },
+        });
+        const { reconcileDshHooks } = await import('../dsh-hooks.js');
+        await reconcileDshHooks([], { manifestPath: path.join(tmp, 'managed-hooks.json') });
+        const out: string[] = [];
+        const consoleLog = vi.spyOn(console, 'log').mockImplementation((m?: unknown) => { out.push(String(m)); });
+
+        try {
+            await hooksList({});
+        } finally {
+            consoleLog.mockRestore();
+            await fse.remove(tmp);
+        }
+
+        const text = out.join('\n');
+        expect(text).toMatch(/^dsh\s+installed\s+/m);
+        const builtin = text.slice(text.indexOf('Built-in hooks (A)'), text.indexOf('Team hooks (B)'));
+        const dsh = builtinBlock(builtin, 'dsh') ?? [];
+        expect(dsh).toHaveLength(3);
+        expect(dsh.join('\n')).not.toMatch(/^Stop  →/m);
+        expect(dsh.some((line) => line.startsWith('SessionStart  →'))).toBe(true);
+    });
 });
 
 describe('hooksRemove', () => {
@@ -994,5 +1025,50 @@ describe('hooksRemove', () => {
     it('propagates error when not initialized', async () => {
         mockedAutoDetectInit.mockRejectedValue(new Error('teamai is not initialized'));
         await expect(hooksRemove({})).rejects.toThrow('not initialized');
+    });
+
+    it('removes only the tool named by --tool and cleans its DSH bridged file', async () => {
+        const tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-hooks-remove-dsh-tool-'));
+        mockHome(tmp);
+        const bridged = path.join(tmp, '.teamai', 'team-hooks', 'dsh.json');
+        const piHook = path.join(tmp, '.pi', 'agent', 'extensions', 'teamai-hooks.ts');
+        await fse.outputJson(bridged, { hooks: {} });
+        await fse.outputFile(piHook, '// [teamai] hooks extension');
+        mockedAutoDetectInit.mockResolvedValue({
+            localConfig: mockLocalConfig,
+            teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' }, pi: { skills: '.pi/skills' } } },
+        });
+
+        try {
+            await hooksRemove({ tool: 'dsh' });
+            expect(mockedReconcile).toHaveBeenCalledWith(
+                { dsh: { skills: '.dsh/skills' }, pi: { skills: '.pi/skills' } },
+                expect.any(String),
+                [],
+                expect.stringContaining('managed-hooks.json'),
+                expect.objectContaining({ removeAll: true, filterAgents: ['dsh'] }),
+            );
+            expect(await fse.pathExists(bridged)).toBe(false);
+            expect(await fse.pathExists(piHook)).toBe(true);
+            expect(log.success).toHaveBeenCalledWith('Hooks removed from dsh');
+        } finally {
+            await fse.remove(tmp);
+        }
+    });
+
+    it('rejects an unknown --tool name before removing anything', async () => {
+        mockedAutoDetectInit.mockResolvedValue({
+            localConfig: mockLocalConfig,
+            teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' } } },
+        });
+
+        try {
+            await hooksRemove({ tool: 'not-a-tool' });
+            expect(process.exitCode).toBe(2);
+            expect(log.error).toHaveBeenCalledWith(expect.stringContaining('Unknown tool "not-a-tool"'));
+            expect(mockedReconcile).not.toHaveBeenCalled();
+        } finally {
+            process.exitCode = undefined;
+        }
     });
 });

@@ -262,7 +262,7 @@ describe('uninstall', () => {
     await fse.remove(tmpDir);
   });
 
-  it.each(['mount', 'config', 'mount and config'])('removes dsh hooks without the legacy overlay when only %s remains (#1219)', async (remaining) => {
+  it.each([['mount', false], ['config', true], ['mount and config', true]] as const)('removes dsh hooks and legacy leftovers when only %s remains (#1219)', async (remaining, hasConfig) => {
     const homeDir = path.join(tmpDir, 'home');
     const repoPath = path.join(tmpDir, 'team-repo');
     const dshHome = path.join(homeDir, '.dsh');
@@ -275,7 +275,7 @@ describe('uninstall', () => {
     await fse.writeFile(patchPath, memberPatch + (remaining.includes('mount') ? YAML.stringify([{
       insert: [{ id: 'teamai-hooks-claude-code', name: '@deepseek-ai/dsh-hooks-claude-code', config: { configPath: hooksPath } }],
     }]) : ''));
-    if (remaining.includes('config')) await fse.outputJson(hooksPath, { hooks: {} });
+    if (hasConfig) await fse.outputJson(hooksPath, { hooks: {} });
     mockAutoDetectInit.mockResolvedValue({
       localConfig: makeLocalConfig(homeDir, repoPath, { enabledAgents: ['dsh', 'claude'] }),
       teamConfig: makeTeamConfig({ toolPaths: { dsh: { skills: '.dsh/skills' }, claude: { skills: '.claude/skills' } } }),
@@ -283,8 +283,14 @@ describe('uninstall', () => {
 
     await uninstall({ force: true, agent: 'dsh' });
 
+    if (hasConfig) {
+      expect(mockReconcileHooks).toHaveBeenCalledWith(
+        hooksPath, 'dsh', [], expect.objectContaining({ removeAll: true, keepRecords: true }),
+      );
+      expect(await fse.pathExists(hooksPath)).toBe(false);
+    }
     expect(mockReconcileHooks).toHaveBeenCalledWith(
-      hooksPath, 'dsh', [], expect.objectContaining({ removeAll: true }),
+      path.join(homeDir, '.teamai', 'team-hooks', 'dsh.json'), 'dsh', [], expect.objectContaining({ removeAll: true }),
     );
     const patch = await fse.readFile(patchPath, 'utf8');
     expect(patch).toContain('# my tweaks');
@@ -1853,14 +1859,10 @@ console.error('Could not remove podman image teamai-warm:fedcba9876543210: podma
         return { kept, holdsTeamai: () => fse.pathExists(kept) };
       }
       case 'dsh-hooks': {
-        const { reconcileDshHooks, resolveDshHookConfigPath, resolveDshHomePatchPath } = await import('../dsh-hooks.js');
-        // The mount refuses a dangling plugin reference (#2262), so the profile
-        // gets the package dsh would resolve the row against.
-        const pluginDir = path.join(homeDir, '.dsh', 'node_modules', '@deepseek-ai', 'dsh-hooks-claude-code');
-        await fse.outputJson(path.join(pluginDir, 'package.json'), { name: '@deepseek-ai/dsh-hooks-claude-code', main: 'index.js' });
-        await fse.outputFile(path.join(pluginDir, 'index.js'), 'module.exports = {};\n');
+        const { reconcileDshHooks, resolveDshHomePatchPath, inspectDshHookInstallation } = await import('../dsh-hooks.js');
+        await fse.ensureDir(path.join(homeDir, '.dsh'));
         await reconcileDshHooks([], { manifestPath: path.join(homeDir, '.teamai', 'managed-hooks.json') });
-        return { kept: resolveDshHomePatchPath(), holdsTeamai: () => actualHooks.hasTeamaiHooks(resolveDshHookConfigPath(), 'dsh') };
+        return { kept: resolveDshHomePatchPath(), holdsTeamai: async () => (await inspectDshHookInstallation()).installed };
       }
       case 'kiro-hooks': {
         const { injectKiroHooks, kiroHookFile, ownsKiroHooks } = await import('../kiro-hooks.js');

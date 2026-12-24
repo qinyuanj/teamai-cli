@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { existsSync, realpathSync } from 'node:fs';
 import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import { z } from 'zod';
-import { readJson, readJsonObject, writeJson, writeJsonKeepingComments, readFileSafe, writeFile, ensureDir, pathExists } from './utils/fs.js';
+import { readJson, readJsonObject, writeJson, writeJsonKeepingComments, readFileSafe, writeFile, ensureDir, pathExists, remove } from './utils/fs.js';
 import { log } from '@teamai/shared/log';
 import { mapStrings, type JsonSyntax, isJsonObject, JsonValueSchema, type JsonValue } from '@teamai/shared/json';
 import {
@@ -3893,7 +3893,7 @@ async function isBridgedToolInstalled(tool: string, baseDir: string, installedBa
     case 'hermes-plugin': return pathExists(toolHome('hermes'));
     case 'openclaw-hook': return await openclawWorkspaceDir() !== null;
     case 'agy-hooks': return pathExists(toolHome('agy'));
-    case 'dsh-hooks': return false;
+    case 'dsh-hooks': return pathExists(toolHome('dsh'));
     default: {
       const unhandled: never = channel.adapter;
 
@@ -4200,6 +4200,8 @@ export async function reconcileHooksToAllTools(
     /** Collects the tools whose hook files a write failure left as they were. */
     unwritten?: string[];
     codexTrust?: CodexTrustPolicy;
+    /** Test seam: the generated DSH plugin source to reconcile instead of the default builder. */
+    dshPluginSource?: string;
     /** The tools whose records stay: another copy of their hooks could not be cleaned, and a retry needs them (#1221). */
     keepRecordsFor?: ReadonlySet<string>;
   } = {},
@@ -4420,24 +4422,21 @@ export async function reconcileHooksToAllTools(
       continue;
     }
 
-    // DeepSeek Harness has no settings-file hook surface. Its official
-    // Claude-hook bridge is a Cordis plugin loaded through a user-supplied
-    // profile patch, so keep the generated config and patch in ~/.teamai.
     if (tool === 'dsh') {
       if (opts.settingsOnly) continue;
 
       try {
-        const { isDshInstalled, reconcileDshHooks, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
+        const { reconcileDshHooks } = await import('./dsh-hooks.js');
+        await reconcileDshHooks(defs, {
+          manifestPath: teamManifestPath,
+          removeAll: opts.removeAll,
+          builtinOverride: opts.builtinOverride,
+          heldTeamHookIds: opts.heldTeamHookIds,
+          pluginSource: opts.dshPluginSource,
+        });
+        await reconcileBridged(tool);
 
-        if (opts.removeAll || await isDshInstalled()) {
-          if (await skipInstalled(resolveDshHookConfigPath(), 'dsh')) continue;
-          await reconcileDshHooks(defs, {
-            manifestPath: teamManifestPath,
-            removeAll: opts.removeAll,
-            builtinOverride: opts.builtinOverride,
-            heldTeamHookIds: opts.heldTeamHookIds,
-          });
-        }
+        if (opts.removeAll && opts.scope !== 'project') await remove(bridgedTeamHookFile(tool));
       } catch (e) {
         log.warn(`Failed to reconcile DeepSeek Harness hooks: ${e instanceof Error ? e.message : String(e)}`);
         opts.unwritten?.push(tool);

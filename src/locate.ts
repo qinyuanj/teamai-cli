@@ -1538,7 +1538,7 @@ function adapterDirIn(adapter: Exclude<HookAdapterId, 'openclaw-hook'>, homeOf: 
     // agy reads `hooks.json` from its config root itself.
     case 'agy-hooks':
       return homeOf('agy');
-    // The bridge config lives with teamai; dsh loads it through the row teamai keeps in `$DSH_HOME/cordis.patch.yml`.
+    // Generated plugins live with teamai; dsh loads the current one through the row in `$DSH_HOME/cordis.patch.yml`.
     case 'dsh-hooks':
       return p.join(host.home, '.teamai', 'dsh');
     default: {

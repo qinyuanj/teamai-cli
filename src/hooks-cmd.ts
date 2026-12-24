@@ -19,9 +19,12 @@ import {
     scopedToolPaths,
 } from './types.js';
 import { getUserHome } from '@teamai/shared/home';
-import { pathExists } from './utils/fs.js';
+import { pathExists, remove } from './utils/fs.js';
 import { hasPiHooks, removePiHooks, PI_HOOK_FILE } from './pi-hooks.js';
 import { hasKiroHooks, kiroHookFile, removeKiroHooks } from './kiro-hooks.js';
+import { bridgedTeamHookFile } from './bridged-team-hooks.js';
+import { toolOf } from './tool-registry.js';
+import { normalizeAgentList } from './known-agents.js';
 
 type HookListStatus = HookStatus | 'not configured';
 
@@ -85,14 +88,6 @@ async function adapterHookArtifacts(tool: string): Promise<string[] | null> {
         return [path.join(hookAdapterDir('opencode-plugin'), OPENCODE_HOOK_FILE)];
     }
 
-    if (tool === 'dsh') {
-        const { resolveDshHookConfigPath, resolveDshHomePatchPath } = await import('./dsh-hooks.js');
-
-        // DSH reads neither settings.json nor hooks.json under its home: the Claude-format hook config teamai
-        // generates is mounted by a row in `$DSH_HOME/cordis.patch.yml`. Both halves are the installation.
-        return [resolveDshHookConfigPath(), resolveDshHomePatchPath()];
-    }
-
     if (tool === 'hermes') {
         const { getReportScriptPath } = await import('./hermes-hooks.js');
 
@@ -126,10 +121,17 @@ async function removeAdapterHooks(adapter: HookAdapterId, dir: string): Promise<
         case 'pi-extension':
             return removePiHooks(dir);
         // These adapters' homes have no default-home leftovers (`Home.moves.defaultHomeLeftovers`).
+        case 'dsh-hooks': {
+            const { removeDshPluginFiles } = await import('./dsh-plugin.js');
+
+            await removeDshPluginFiles(dir);
+
+            return;
+        }
+
         case 'omp-extension':
         case 'hermes-plugin':
         case 'openclaw-hook':
-        case 'dsh-hooks':
         case 'kiro-hooks':
         case 'agy-hooks':
             return;
@@ -265,6 +267,20 @@ export async function hooksList(_options: GlobalOptions): Promise<void> {
             continue;
         }
 
+        if (tool === 'dsh') {
+            const { currentDshPluginPath, inspectDshHookInstallation } = await import('./dsh-hooks.js');
+            const status = await inspectDshHookInstallation();
+
+            rows.push({
+                tool,
+                status: status.installed ? 'installed' : 'missing',
+                settingsPath: formatDisplayPath(status.pluginPath ?? currentDshPluginPath()),
+                // DSH is the adapter that honors builtin overrides itself.
+                builtinDefs: applyBuiltinOverride(installedBuiltinHookDefs(tool, false), builtinOverride),
+            });
+            continue;
+        }
+
         const hookPath = hookScopedPaths[tool]?.hooks
             ? ownOf(await locate(tool, 'hooks', install))?.path
             : hookScopedPaths[tool]?.settings
@@ -389,11 +405,31 @@ export async function hooksList(_options: GlobalOptions): Promise<void> {
  * Handler for `teamai hooks remove`.
  * Removes built-in (A) + team (B) teamai hooks from all configured AI tool settings.
  */
-export async function hooksRemove(_options: GlobalOptions): Promise<void> {
+export async function hooksRemove(options: GlobalOptions & { tool?: string } = {}): Promise<void> {
     // oxlint-disable-next-line teamai/config-load-options -- hooks remove is a write-only command; the CLI refuses dry-run before this handler
     const { localConfig, teamConfig } = await autoDetectInit();
     // An index an older release left in the tree still owns Copilot's team hooks (#993).
     await migrateLegacyManagedHooks(localConfig);
+    const scopedPaths = scopedToolPaths(teamConfig, localConfig);
+    const requestedTools = normalizeAgentList(options.tool);
+    let onlyTool: string | undefined;
+
+    if (options.tool !== undefined) {
+        const requested = requestedTools[0];
+        const match = requested === undefined ? undefined : Object.keys(scopedPaths).find((tool) => tool.toLowerCase() === requested.toLowerCase());
+        const known = requested === undefined ? undefined : toolOf(requested)?.name;
+
+        if (requestedTools.length !== 1 || requested === undefined || (match === undefined && known === undefined)) {
+            log.error(`Unknown tool "${options.tool}". Available tools: ${Object.keys(scopedPaths).join(', ')}`);
+            process.exitCode = 2;
+
+            return;
+        }
+
+        onlyTool = match ?? known;
+    }
+
+    const includes = (tool: string): boolean => onlyTool === undefined || onlyTool === tool;
 
     const { baseDir, manifestPath, scope: hookScope } = resolveHookScope(localConfig);
 
@@ -410,6 +446,7 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
     const keepRecordsFor = new Set<string>();
 
     for (const tool of Object.keys(scopedToolPaths(teamConfig, localConfig))) {
+        if (!includes(tool)) continue;
         const where = await locate(tool, 'hooks', install);
 
         for (const { place } of where.retired) {
@@ -433,7 +470,11 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
     // miss (and leave behind) every tool whose user-scope prefix differs.
     const unwritten: string[] = [];
 
-    const reconciledMainTools = await reconcileHooksToAllTools(hookToolPathsForConfig(teamConfig, localConfig), baseDir, [], manifestPath, {
+    const reconcileToolPaths = hookToolPathsForConfig(teamConfig, localConfig);
+
+    if (onlyTool === 'dsh' && !Object.hasOwn(reconcileToolPaths, 'dsh')) reconcileToolPaths.dsh = {};
+
+    const reconcileOptions: Parameters<typeof reconcileHooksToAllTools>[4] = {
         removeAll: true,
         scope: localConfig.scope,
         toolRoots: localConfig.toolRoots,
@@ -446,7 +487,10 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
         codexTrust: codexTrustPolicy(localConfig),
         keepRecordsFor,
         unwritten,
-    });
+    };
+
+    if (onlyTool !== undefined) reconcileOptions.filterAgents = [onlyTool];
+    const reconciledMainTools = await reconcileHooksToAllTools(reconcileToolPaths, baseDir, [], manifestPath, reconcileOptions);
 
     const copilotHooks = await locate(COPILOT_TOOL_ID, 'hooks', install);
 
@@ -454,7 +498,7 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
         ? undefined
         : (workspaceHooksOf(copilotHooks) ?? ownOf(copilotHooks))?.path;
 
-    if (copilotFile !== undefined) {
+    if (copilotFile !== undefined && includes(COPILOT_TOOL_ID)) {
         await reconcileHooks(
             copilotFile,
             COPILOT_TOOL_ID,
@@ -469,7 +513,7 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
 
     // Copilot loads every user hook file, so built-ins another project's filename
     // installed would take over the dispatch.
-    if (teamConfig.toolPaths[COPILOT_TOOL_ID]) {
+    if (teamConfig.toolPaths[COPILOT_TOOL_ID] && includes(COPILOT_TOOL_ID)) {
         await removeCopilotGlobalBuiltins();
     }
 
@@ -478,21 +522,27 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
     // differs from the primary target — never HOME (shared with user scope, and
     // the primary target itself when projectRoot IS the home dir), and never
     // re-running on the primary target in self mode.
-    await sweepLegacyProjectHooks(teamConfig.toolPaths, localConfig, reconciledMainTools, unwritten);
+    const sweepToolPaths = onlyTool === undefined
+        ? teamConfig.toolPaths
+        : teamConfig.toolPaths[onlyTool] ? { [onlyTool]: teamConfig.toolPaths[onlyTool] } : {};
+
+    await sweepLegacyProjectHooks(sweepToolPaths, localConfig, reconciledMainTools, unwritten);
 
     // Pi has one shared user extension. `hooks remove` is an explicit global
     // hook-disable action even when invoked from a project; project uninstall
     // follows scope ownership separately and preserves this file.
-    if (teamConfig.toolPaths.pi) {
+    if (teamConfig.toolPaths.pi && includes('pi')) {
         await removePiHooks();
     }
 
-    if (teamConfig.toolPaths.kiro) await removeKiroHooks();
+    if (teamConfig.toolPaths.kiro && includes('kiro')) await removeKiroHooks();
 
-    if (teamConfig.toolPaths.agy) {
+    if (teamConfig.toolPaths.agy && includes('agy')) {
         const { reconcileAgyHooks } = await import('./agy-hooks.js');
         await reconcileAgyHooks({ removeAll: true });
     }
+
+    if (includes('dsh') && await pathExists(bridgedTeamHookFile('dsh'))) await remove(bridgedTeamHookFile('dsh'));
 
     const left = new Set([...keepRecordsFor, ...unwritten]);
 
@@ -503,5 +553,5 @@ export async function hooksRemove(_options: GlobalOptions): Promise<void> {
         return;
     }
 
-    log.success('Hooks removed from all AI tool settings');
+    log.success(onlyTool === undefined ? 'Hooks removed from all AI tool settings' : `Hooks removed from ${onlyTool}`);
 }

@@ -1147,15 +1147,6 @@ function sessionStartDispatchEntries(eventMap: HookEventMap | undefined): { comm
 }
 
 /**
- * The teamai `hook-dispatch session-start` commands under `SessionStart` in a
- * Claude-shaped map of hook events (ZCode's `hooks.events`, the dsh bridge's
- * `hooks`).
- */
-function sessionStartDispatches(eventMap: HookEventMap): string[] {
-  return sessionStartDispatchEntries(eventMap).map(({ command, args }) => [command, ...args].join(' '));
-}
-
-/**
  * Whether the registered ZCode entry hands back what it is given.
  *
  * ZCode talks to a `process` hook over stdio — one JSON line in, the reply on
@@ -1301,20 +1292,13 @@ async function buildProjectRulesHookChecks(ctx: DoctorContext): Promise<Check[]>
   }
 
   if (!isAgentExcluded(localConfig, 'dsh') && await isDshInstalled()) {
-    const { isDshHooksMounted, resolveDshHomePatchPath, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
-    const configPath = resolveDshHookConfigPath();
-    const homePatchPath = resolveDshHomePatchPath();
-    const mounted = await isDshHooksMounted(configPath);
-    const read = await readJsonObject(configPath);
-    const registered = read.kind === 'ok' && sessionStartDispatches(HookEventMapSchema.parse(read.value.hooks)).length > 0;
-    const broken = [...(mounted ? [] : [homePatchPath]), ...(registered ? [] : [configPath])];
+    const { inspectDshHookInstallation } = await import('./dsh-hooks.js');
+    const status = await inspectDshHookInstallation();
     checks.push({
       name: 'Project rules reach dsh through its session-start hook',
       source: 'local',
-      check: async () => broken.length === 0,
-      fix: `${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness `
-        + 'sessions in this project get none of the team rules. Run `teamai hooks inject` to rewrite '
-        + `${broken.length === 1 ? 'it' : 'them'}.`,
+      check: async () => status.ready,
+      fix: status.fix,
     });
   }
 

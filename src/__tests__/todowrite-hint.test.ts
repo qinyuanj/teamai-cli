@@ -214,7 +214,7 @@ describe('the TodoWrite hint comes from the PostToolUse * pass (#1788)', () => {
 
   const disable = (...keys: string[]) => fse.outputFile(path.join(repo, 'hooks', 'hooks.yaml'), `builtin:\n  disabled:\n${keys.map((key) => `    - ${key}\n`).join('')}`);
 
-  it.each(['claude', 'codebuddy', 'cursor', 'codex', 'dsh'])('nudges %s, which had the TodoWrite entry, from its wildcard pass', async (tool) => {
+  it.each(['claude', 'codebuddy', 'cursor', 'codex'])('nudges %s, which had the TodoWrite entry, from its wildcard pass', async (tool) => {
     expect(await wildcardReply(tool)).toContain('[teamai:todowrite-hint]');
   });
 
@@ -222,7 +222,7 @@ describe('the TodoWrite hint comes from the PostToolUse * pass (#1788)', () => {
     expect(await wildcardReply('claude', 'Read')).toBeNull();
   });
 
-  it.each(['opencode', 'pi', 'omp', 'agy'])('gives %s, whose adapter never installed the TodoWrite entry, no hint', async (tool) => {
+  it.each(['opencode', 'pi', 'omp', 'agy', 'dsh'])('gives %s, whose adapter never installed the TodoWrite entry, no hint', async (tool) => {
     expect(await wildcardReply(tool)).toBeNull();
   });
 

@@ -314,32 +314,6 @@ function getLoginDeferredDispatchCommand(event: string, tool: string): string {
 }
 
 /**
- * Tools whose hook runner on Windows is PowerShell itself, so the rendered
- * command must be PowerShell syntax there rather than the POSIX `bash -lc "…"`
- * form. Two such hosts so far:
- *
- * - DSH: its Claude-compatible bridge hands each command to its own shell,
- *   which on Windows is `@deepseek-ai/dsh-pwsh-local` — a PowerShell runner
- *   that prepends an encoding preamble to the command and parses the result
- *   (issue #1005).
- * Codex also runs command hooks with PowerShell on Windows (issue #1074), but
- * its entries have a Windows-only `commandWindows`, which toCodexEntry in
- * hooks.ts fills with the PowerShell form; its `command` stays the POSIX form
- * on every platform, so a project `.codex/hooks.json` a repository commits does
- * not change with the platform of the member who pulled last.
- */
-const WINDOWS_PWSH_TOOLS = new Set(['dsh']);
-
-/**
- * True when this tool's hook runner is PowerShell on this platform, so the
- * rendered command must be PowerShell syntax (getPwshDispatchCommand). Kept
- * platform-gated: POSIX hosts use their shell and TeamAI's PATH wrapper.
- */
-export function toolUsesPwshShell(tool: string): boolean {
-  return process.platform === 'win32' && WINDOWS_PWSH_TOOLS.has(baseToolOf(tool));
-}
-
-/**
  * The command of a team-hook dispatcher entry (#915): it runs the team hooks of
  * the project the hook's cwd belongs to. Unlike the built-ins it keeps stderr
  * and the exit status, which carry a team hook's blocking decision (exit 2).
@@ -419,28 +393,6 @@ function getWrapperDispatchCommand(event: string, tool: string, matcher?: string
   }
 
   return `PATH="$HOME/${TEAMAI_BIN_DIR}:$PATH" teamai hook-dispatch ${event} --tool ${tool}${matcherArg} 2>/dev/null || true`;
-}
-
-/**
- * PowerShell counterpart of getDispatchCommand, for tools whose Windows hook
- * runner is PowerShell itself (see WINDOWS_PWSH_TOOLS).
- *
- * Two details carry the POSIX form's contract into PowerShell: `2>$null` is
- * the `/dev/null` redirect, and `; exit 0` is the `|| true` fail-open so a
- * hook that fails never reads as `allowed:false` to the host. The command is
- * emitted bare rather than wrapped in `pwsh -Command "…"` because the host's
- * own shell is already PowerShell — spawning a second one would only add a
- * dependency on `pwsh` being installed. Only the dispatcher tail differs from
- * the bash form, so the dispatching tool and matcher stay byte-identical.
- *
- * Deliberately not used for the GUI tools: WorkBuddy and CodeBuddy reach hook
- * subprocesses with a limited PATH, so they keep the `$HOME/.teamai/bin`
- * wrapper (getWrapperDispatchCommand) their hosts can parse.
- */
-function getPwshDispatchCommand(event: string, tool: string, matcher?: string): string {
-  const matcherArg = matcher && matcher !== '*' ? ` --matcher ${matcher}` : '';
-
-  return `teamai hook-dispatch ${event} --tool ${tool}${matcherArg} 2>$null; exit 0`;
 }
 
 /** Canonical, ordered description of each built-in hook. Order is load-bearing
@@ -621,11 +573,9 @@ function renderBuiltinDefs(tool: string, specs: BuiltinHookSpec[], form: Builtin
 
   const buildCommand = base === 'zcode'
     ? getRawDispatchCommand
-    : toolUsesPwshShell(tool)
-      ? getPwshDispatchCommand
-      : isShellDependentTool(tool) || base === 'dsh'
-        ? getWrapperDispatchCommand
-        : getDispatchCommand;
+    : isShellDependentTool(tool)
+      ? getWrapperDispatchCommand
+      : getDispatchCommand;
 
   return specs.flatMap((spec): HookDef[] => {
     const def = {
@@ -738,8 +688,15 @@ const ADAPTER_BUILTIN_HOOKS: Record<HookAdapterId, AdapterBuiltinHooks | null> =
   // the other claw variants share its workspace resolver, so reconciliation
   // does not route them (see reconcileHooksToAllTools).
   'openclaw-hook': { keys: ['Hook dispatch session-start', 'Hook dispatch prompt-submit'] },
-  // dsh's hooks file is reconciled like a settings file, so dsh takes the full `builtinHookDefs`.
-  'dsh-hooks': null,
+  // dsh-hooks.ts mounts one native Cordis plugin that dispatches these four events itself.
+  'dsh-hooks': {
+    keys: [
+      'Hook dispatch session-start',
+      'Hook dispatch stop',
+      POST_TOOL_USE_WILDCARD_KEY,
+      'Hook dispatch prompt-submit',
+    ],
+  },
 };
 
 /**
@@ -762,6 +719,7 @@ export function installedBuiltinHookDefs(tool: string, settingsDriven: boolean):
     key: spec.key,
     event: spec.event,
     matcher: spec.matcher,
+    timeout: spec.timeoutSec,
     command: getRawDispatchCommand(spec.dispatchEvent, tool, spec.matcher) + (adapter.suffix ?? ''),
     description: `${TEAMAI_HOOK_DESCRIPTION_PREFIX} ${spec.key}`,
   }] : []));

@@ -1222,11 +1222,12 @@ hooksCmd
 
 hooksCmd
   .command('remove')
-  .description('Remove teamai hooks from all AI tool settings')
-  .action(async () => {
+  .description('Remove teamai hooks from all AI tool settings, or only from one tool')
+  .option('--tool <tool>', 'Only remove hooks for this tool, such as dsh; omit to remove from every configured tool')
+  .action(async (cmdOpts) => {
     const globalOpts = program.opts<GlobalOptions>();
     const { hooksRemove } = await import('./hooks-cmd.js');
-    await hooksRemove(globalOpts);
+    await hooksRemove({ ...globalOpts, ...cmdOpts });
   });
 
 // ─── MCP commands ───────────────────────────────────────

@@ -2210,7 +2210,7 @@ describe('reconcileHooks — a hook a workspace holds back (#913)', () => {
   it('keeps a held hook in DeepSeek Harness\'s bridge file', async () => {
     await fse.ensureDir(path.join(home, '.dsh'));
     const manifestPath = path.join(home, 'managed-hooks.json');
-    const bridge = path.join(home, '.teamai', 'dsh', 'hooks.json');
+    const bridge = path.join(home, '.teamai', 'team-hooks', 'dsh.json');
     const hook: HookDef = { source: 'team', key: 'held-hook', event: 'Stop', command: 'echo held-ran', description: '[teamai:hook:held-hook] held' };
     const opts = { scope: 'project' as const, teamHookProjectRoot: await fse.realpath(project) };
     await reconcileHooksToAllTools({ dsh: {} }, home, [hook], manifestPath, opts);

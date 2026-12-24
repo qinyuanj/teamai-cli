@@ -42,13 +42,6 @@ describe.runIf(process.platform === 'win32')('hook shells on Windows: session-st
     expect(dispatched('claude')).toBe(true);
   });
 
-  it('Windows PowerShell runs the PowerShell form, as DSH does', () => {
-    const run = spawnSync('powershell.exe', ['-NoProfile', '-Command', sessionStartCommand('dsh')], { input, encoding: 'utf8' });
-
-    expect(run.status).toBe(0);
-    expect(dispatched('dsh')).toBe(true);
-  });
-
   it('node runs teamai.cmd through a shell, as the Pi extension does', () => {
     const run = spawnSync('teamai.cmd', ['hook-dispatch', 'session-start', '--tool', 'pi'], { input, encoding: 'utf8', shell: true });
 
@@ -90,7 +83,7 @@ describe.runIf(process.platform === 'win32')('hook shells on Windows: a hook fol
       .toBe('folder-ran');
   });
 
-  it('Windows PowerShell runs the folder\'s script, as DSH does', async () => {
+  it('Windows PowerShell runs the PowerShell form of a folder\'s script', async () => {
     expect(await run({ 'scan.ps1': 'Write-Output folder-ran\n' }, '& "${TEAMAI_HOOK_DIR}/scan.ps1"', (command, env) =>
       spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], { env, encoding: 'utf8' })))
       .toBe('folder-ran');

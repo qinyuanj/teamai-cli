@@ -154,8 +154,8 @@ describe('the team hooks a bridge runs', () => {
     });
 
   it('only the adapter tools run team hooks through the bridge', () => {
-    expect(['opencode', 'omp', 'pi', 'openclaw', 'kiro', 'hermes'].filter(isBridgedTeamHookTool)).toHaveLength(6);
-    expect(['claude', 'codex', 'cursor', 'dsh', 'joycode', 'trae', 'my-tool'].filter(isBridgedTeamHookTool)).toEqual([]);
+    expect(['opencode', 'omp', 'pi', 'openclaw', 'kiro', 'hermes', 'dsh'].filter(isBridgedTeamHookTool)).toHaveLength(7);
+    expect(['claude', 'codex', 'cursor', 'joycode', 'trae', 'my-tool'].filter(isBridgedTeamHookTool)).toEqual([]);
   });
 
   it('a hand-edited file that is not a hook file runs nothing, and says how to fix it', async () => {
