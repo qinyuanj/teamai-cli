@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { builtinHookDefs, builtinHookForm, applyBuiltinOverride, recognisedBuiltinHookDefs, _resetShellCache } from '../builtin-hooks.js';
+import { builtinHookDefs, builtinHookForm, applyBuiltinOverride, installedBuiltinHookDefs, recognisedBuiltinHookDefs, takesAllBuiltins, _resetShellCache } from '../builtin-hooks.js';
 import { getAgentVersion } from '../agent-version.js';
 import { channelsOf } from '../tool-registry.js';
 
@@ -99,53 +99,37 @@ describe('builtinHookDefs — unified built-in hook model', () => {
   });
 });
 
-// DSH's Windows hook runner is PowerShell (@deepseek-ai/dsh-pwsh-local), so the
-// POSIX `bash -lc "…"` wrapper is a ParserError there and every dsh hook failed
-// silently (issue #1005). The rendered command has to be PowerShell syntax on
-// Windows and use the PATH wrapper on POSIX.
-describe('builtinHookDefs — dsh shell syntax by platform (#1005)', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('renders a bare PowerShell dispatch on Windows, not the bash wrapper', () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
-    const defs = builtinHookDefs('dsh');
-    expect(defs.length).toBeGreaterThan(0);
+describe('DSH native built-in hooks', () => {
+  it('reports the four plugin-dispatched built-ins as raw dispatch commands with default timeouts', () => {
+    const defs = installedBuiltinHookDefs('dsh', false);
+    expect(defs.map((def) => def.key)).toEqual([
+      'Hook dispatch session-start', 'Hook dispatch stop', 'Hook dispatch post-tool-use wildcard', 'Hook dispatch prompt-submit',
+    ]);
+    expect(defs.map((def) => def.matcher)).toEqual(['*', '*', '*', '*']);
+    expect(defs.map((def) => def.timeout)).toEqual([15, 15, 10, 10]);
     for (const def of defs) {
-      expect(def.command).toMatch(/^teamai hook-dispatch \S+ --tool dsh(?: --matcher \S+)? 2>\$null; exit 0$/);
-      // Nothing the PowerShell parser would reject, and no second PowerShell.
-      expect(def.command).not.toContain('-lc');
-      expect(def.command).not.toContain('2>/dev/null');
-      expect(def.command).not.toContain('|| true');
+      expect(def.command).toMatch(/^teamai hook-dispatch \S+ --tool dsh(?: --matcher \S+)?$/);
       expect(def.command).not.toContain('bash');
-    }
-  });
-
-  it('differs from the POSIX form only in the shell contract', () => {
-    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
-    const posix = builtinHookDefs('dsh');
-    platform.mockReturnValue('win32');
-    const windows = builtinHookDefs('dsh');
-    expect(windows.map((d) => d.key)).toEqual(posix.map((d) => d.key));
-    windows.forEach((def, i) => {
-      const dispatch = posix[i].command.replace(/^PATH="\$HOME\/\.teamai\/bin:\$PATH" (.+) 2>\/dev\/null \|\| true$/, '$1');
-      expect(dispatch).not.toBe(posix[i].command);
-      expect(def.command).toBe(`${dispatch} 2>$null; exit 0`);
-    });
-  });
-
-  it('uses the managed PATH wrapper without a login shell on POSIX', () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
-    const defs = builtinHookDefs('dsh');
-    expect(defs.length).toBeGreaterThan(0);
-    for (const def of defs) {
-      expect(def.command).not.toContain('-lc');
-      expect(def.command).toContain('PATH="$HOME/.teamai/bin:$PATH" teamai');
-      expect(def.command).toContain('2>/dev/null');
-      expect(def.command).toContain('|| true');
       expect(def.command).not.toContain('2>$null');
+      expect(def.command).not.toContain('2>/dev/null');
     }
+  });
+
+  it('keeps the slice adapter-driven and off the TodoWrite hint', () => {
+    expect(takesAllBuiltins('dsh')).toBe(false);
+    expect(takesAllBuiltins('claude')).toBe(true);
+    expect(takesAllBuiltins('opencode')).toBe(false);
+  });
+
+  it('applies builtin.disabled and timeout overrides to the DSH slice', () => {
+    const defs = applyBuiltinOverride(installedBuiltinHookDefs('dsh', false), {
+      disabled: ['Hook dispatch stop'],
+      overrides: { 'Hook dispatch post-tool-use wildcard': { timeout: 42 } },
+    });
+    expect(defs.map((def) => def.key)).toEqual([
+      'Hook dispatch session-start', 'Hook dispatch post-tool-use wildcard', 'Hook dispatch prompt-submit',
+    ]);
+    expect(defs.find((def) => def.key === 'Hook dispatch post-tool-use wildcard')?.timeout).toBe(42);
   });
 });
 

@@ -670,11 +670,11 @@ describe('hooks', () => {
   });
 
   describe('agent hooks (issue #238)', () => {
-    it('isAgentHookSupportedTool: a Claude or Codex settings file, or an adapter teamai\'s bridge runs hooks for; not Cursor, Copilot, ZCode, dsh or a tool with no hook channel', () => {
-      for (const t of ['claude', 'codex', 'workbuddy', 'codebuddy', 'codex-internal', 'muse', 'openclaw', 'qclaw', 'easyclaw', 'autoclaw', 'hermes', 'opencode', 'pi', 'omp', 'kiro', 'my-tool']) {
+    it('isAgentHookSupportedTool: a Claude or Codex settings file, or an adapter teamai\'s bridge runs hooks for; not Cursor, Copilot, ZCode or a tool with no hook channel', () => {
+      for (const t of ['claude', 'codex', 'workbuddy', 'codebuddy', 'codex-internal', 'muse', 'openclaw', 'qclaw', 'easyclaw', 'autoclaw', 'hermes', 'opencode', 'pi', 'omp', 'kiro', 'dsh', 'my-tool']) {
         expect(isAgentHookSupportedTool(t), t).toBe(true);
       }
-      for (const t of ['cursor', 'copilot', 'zcode', 'dsh', 'trae']) {
+      for (const t of ['cursor', 'copilot', 'zcode', 'trae']) {
         expect(isAgentHookSupportedTool(t), t).toBe(false);
       }
     });

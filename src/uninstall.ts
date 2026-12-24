@@ -145,7 +145,7 @@ interface RemovalPlan {
   agyHookFile: string | null;
   /** Pi extension files owned by this scope (global for user, legacy project copy for project). */
   piHookFiles: string[];
-  /** DeepSeek Harness home mount, generated hook config, or legacy overlay, if present. */
+  /** DeepSeek Harness native plugin, home patch row, or legacy bridge file, if present. */
   dshHookFile: string | null;
   /** The team hooks teamai's bridge runs for a tool (~/.teamai/team-hooks/<tool>.json). */
   bridgedTeamHookFiles: string[];
@@ -582,13 +582,8 @@ async function discoverToolResources(
       res.hookFiles.push(found);
     }
   } else if (tool === 'dsh') {
-    const { isDshHooksMounted, resolveDshHomePatchPath, resolveDshHookConfigPath, resolveDshPatchPath } = await import('./dsh-hooks.js');
-    const configPath = resolveDshHookConfigPath();
-    const patchPath = resolveDshPatchPath();
-
-    const found = await isDshHooksMounted(configPath) ? resolveDshHomePatchPath()
-      : await pathExists(configPath) ? configPath
-        : await pathExists(patchPath) ? patchPath : null;
+    const { findDshHookLeftover } = await import('./dsh-hooks.js');
+    const found = await findDshHookLeftover();
 
     if (found !== null && globalAdapters) res.dshHookFile = found;
     else if (found !== null) res.keptGlobal.push(found);
@@ -2170,7 +2165,7 @@ function printSummary(plan: RemovalPlan, agentFilter?: string): void {
   }
 
   if (plan.dshHookFile !== null) {
-    console.log('   DeepSeek Harness hook patch:');
+    console.log('   DeepSeek Harness hooks:');
     console.log(`     ${plan.dshHookFile}`);
     console.log('');
   }
@@ -3106,12 +3101,16 @@ async function executeRemoval(
     }
   }
 
-  // (a2d) Remove the DSH bridge config and profile patch through the same
-  // adapter used by `teamai hooks remove`, preserving unrelated hook entries.
+  // (a2d) Remove DSH's generated plugin, home patch row and legacy leftovers
+  // through the same adapter used by `teamai hooks remove`.
+  let dshBridgedRemoved = false;
+
   if (plan.dshHookFile !== null) {
     try {
-      const { reconcileDshHooks } = await import('./dsh-hooks.js');
-      await reconcileDshHooks([], { manifestPath: plan.hookManifestPath, removeAll: true });
+      const { reconcileDshHooks, removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+      await reconcileDshHooks({ manifestPath: plan.hookManifestPath, removeAll: true });
+      await removeDshBridgedTeamHooks({ manifestPath: plan.hookManifestPath });
+      dshBridgedRemoved = true;
     } catch (e) {
       log.warn(`Failed to remove DeepSeek Harness hooks: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -3120,7 +3119,15 @@ async function executeRemoval(
   // (a2e) Remove the team hooks teamai's bridge runs, and OpenClaw's plugin that runs them.
   for (const file of plan.bridgedTeamHookFiles) {
     try {
-      await remove(file);
+      if (file === bridgedTeamHookFile('dsh')) {
+        if (!dshBridgedRemoved) {
+          const { removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+          await removeDshBridgedTeamHooks({ manifestPath: plan.hookManifestPath });
+        }
+      } else {
+        await remove(file);
+      }
+
       log.success(`Removed the team hooks teamai runs from ${file}`);
     } catch (e) {
       log.warn(`Failed to remove ${file}: ${e instanceof Error ? e.message : String(e)}`);

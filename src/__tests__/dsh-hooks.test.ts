@@ -8,128 +8,369 @@ vi.mock('@teamai/shared/log', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), dim: vi.fn() },
 }));
 
-import {
-  DSH_HOOK_CONFIG_FILE,
-  DSH_PATCH_FILE,
-  dshSandboxNote,
-  reconcileDshHooks,
-} from '../dsh-hooks.js';
-import { log } from '@teamai/shared/log';
+import { inspectDshHookInstallation, reconcileDshHooks, resolveDshHomePatchPath, resolveDshPatchPath } from '../dsh-hooks.js';
 import { reconcileHooksToAllTools } from '../hooks.js';
-import type { HookDef } from '../types.js';
+import { resolveCliEntry } from '../builtin-hooks.js';
 import { hookAdapterDir } from '../locate.js';
+import { DSH_PLUGIN_DEFAULT_TIMEOUTS, buildDshPluginSource, dshPluginFileName } from '../dsh-plugin.js';
+import { bridgedTeamHookFile } from '../bridged-team-hooks.js';
+import { log } from '@teamai/shared/log';
+import type { HookDef } from '../types.js';
 
-describe('DeepSeek Harness hook bridge', () => {
+describe('DeepSeek Harness native hooks', () => {
   let tmp: string;
   let home: string;
+  let dshHome: string;
   let previousHome: string | undefined;
 
   beforeEach(async () => {
     tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-dsh-hooks-'));
     home = path.join(tmp, 'home');
     await fse.ensureDir(home);
+    dshHome = path.join(home, '.dsh');
     previousHome = process.env.HOME;
     process.env.HOME = home;
+    vi.stubEnv('DSH_HOME', dshHome);
   });
 
   afterEach(async () => {
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
+    vi.unstubAllEnvs();
     await fse.remove(tmp);
   });
 
   const toolPaths = { dsh: { skills: '.dsh/skills' } } as Record<string, { settings?: string }>;
   const manifest = () => path.join(tmp, 'managed-hooks.json');
-  const bridgeDir = () => hookAdapterDir('dsh-hooks');
-  const hooksFile = () => path.join(bridgeDir(), DSH_HOOK_CONFIG_FILE);
-  const patchFile = () => path.join(bridgeDir(), DSH_PATCH_FILE);
-  const homePatchFile = () => path.join(home, '.dsh', DSH_PATCH_FILE);
-  const teamaiRow = () => ({
-    insert: [{ id: 'teamai-hooks-claude-code', name: '@deepseek-ai/dsh-hooks-claude-code', config: { configPath: hooksFile() } }],
-  });
-
-  // The mount path refuses a dangling plugin reference (#2262), so a test that
-  // asserts the row is written installs a resolvable stand-in first.
-  const installFakeHookPlugin = async (dshHome = path.join(home, '.dsh')) => {
-    const pluginDir = path.join(dshHome, 'node_modules', '@deepseek-ai', 'dsh-hooks-claude-code');
-    await fse.ensureDir(pluginDir);
-    await fse.writeJson(path.join(pluginDir, 'package.json'), { name: '@deepseek-ai/dsh-hooks-claude-code', main: 'index.js' });
-    await fse.writeFile(path.join(pluginDir, 'index.js'), 'module.exports = {};\n');
+  const pluginDir = () => hookAdapterDir('dsh-hooks');
+  const homePatchFile = () => path.join(dshHome, 'cordis.patch.yml');
+  const teamaiEntries = async (): Promise<Array<{ id?: string; name?: string; config?: Record<string, unknown> }>> => {
+    if (!await fse.pathExists(homePatchFile())) return [];
+    const rows = YAML.parseDocument(await fse.readFile(homePatchFile(), 'utf8'), { logLevel: 'silent' }).toJS() as Array<{ insert?: Array<Record<string, unknown>> }>;
+    return rows.flatMap((row) => Array.isArray(row?.insert) ? row.insert as Array<{ id?: string; name?: string; config?: Record<string, unknown> }> : []);
   };
 
-  it('does not create the bridge when dsh is not installed', async () => {
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-    expect(await fse.pathExists(path.join(home, '.teamai', 'dsh'))).toBe(false);
-  });
-
-  it('writes the bridge where only $DSH_HOME exists, the home dsh runs from (#946)', async () => {
-    const dshHome = path.join(tmp, 'dsh-home');
+  it('installs one hashed native plugin and mounts its teamai-hooks row in $DSH_HOME/cordis.patch.yml', async () => {
     await fse.ensureDir(dshHome);
-    vi.stubEnv('DSH_HOME', dshHome);
-    try {
-      await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-      expect(await fse.pathExists(patchFile())).toBe(true);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
+    const profilePatch = path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
+    const memberProfile = '# member profile settings\n- id: member-only\n  disabled: true\n';
+    await fse.outputFile(profilePatch, memberProfile);
 
-  it('does not create the bridge where $DSH_HOME does not exist, even with ~/.dsh (#946)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    vi.stubEnv('DSH_HOME', path.join(tmp, 'missing-dsh-home'));
-    try {
-      await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-      expect(await fse.pathExists(patchFile())).toBe(false);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('writes Claude-compatible hooks and mounts them in the patch dsh applies on every boot (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    await installFakeHookPlugin();
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
 
-    const hooks = JSON.parse(await fse.readFile(hooksFile(), 'utf8')) as { hooks: Record<string, unknown[]> };
-    expect(hooks.hooks.SessionStart).toBeDefined();
-    expect(JSON.stringify(hooks)).toContain('--tool dsh');
+    const entries = (await teamaiEntries()).filter((entry) => entry.id === 'teamai-hooks');
+    expect(entries).toHaveLength(1);
+    const row = entries[0];
+    expect(typeof row.name).toBe('string');
+    const pluginFile = row.name as string;
+    expect(path.isAbsolute(pluginFile)).toBe(true);
+    expect(path.dirname(pluginFile)).toBe(pluginDir());
+    expect(path.basename(pluginFile)).toMatch(/^teamai-hooks\.[0-9a-f]{12}\.mjs$/);
+    expect(await fse.pathExists(pluginFile)).toBe(true);
+    const source = await fse.readFile(pluginFile, 'utf8');
+    expect(source).toBe(buildDshPluginSource());
+    expect(row.config).toEqual({
+      entry: resolveCliEntry(),
+      builtins: ['session-start', 'stop', 'post-tool-use', 'prompt-submit'],
+      timeouts: { ...DSH_PLUGIN_DEFAULT_TIMEOUTS },
+    });
+    expect(await fse.readFile(profilePatch, 'utf8')).toBe(memberProfile);
+    expect(await fse.pathExists(path.join(pluginDir(), 'hooks.json'))).toBe(false);
+    expect(await fse.pathExists(resolveDshPatchPath())).toBe(false);
 
-    expect(YAML.parse(await fse.readFile(homePatchFile(), 'utf8'))).toEqual([teamaiRow()]);
-    // A launcher that still passes --patch keeps booting, and loads the hooks once.
-    expect(YAML.parse(await fse.readFile(patchFile(), 'utf8'))).toEqual([]);
+    const status = await inspectDshHookInstallation();
+    expect(status.installed).toBe(true);
+    expect(status.ready).toBe(true);
+    expect(status.problems).toEqual([]);
   });
 
-  it('keeps the member\'s own rows in $DSH_HOME/cordis.patch.yml through pull and uninstall (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    await installFakeHookPlugin();
-    const mine = '# my tweaks\n- id: telemetry\n  disabled: true\n';
-    await fse.writeFile(homePatchFile(), mine);
+  it('never creates a missing DSH home or patch file', async () => {
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    await reconcileDshHooks({ manifestPath: manifest() });
+
+    expect(await fse.pathExists(dshHome)).toBe(false);
+    expect(await fse.pathExists(resolveDshHomePatchPath())).toBe(false);
+    expect(await fse.pathExists(pluginDir())).toBe(false);
+  });
+
+  it('respects DSH_HOME for the home patch while keeping plugins in teamai data storage', async () => {
+    const moved = path.join(tmp, 'moved-dsh-home');
+    await fse.ensureDir(moved);
+    vi.stubEnv('DSH_HOME', moved);
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+
+    expect(await fse.pathExists(path.join(moved, 'cordis.patch.yml'))).toBe(true);
+    expect(await fse.pathExists(path.join(home, '.dsh'))).toBe(false);
+    const rows = YAML.parse(await fse.readFile(path.join(moved, 'cordis.patch.yml'), 'utf8')) as Array<{ insert?: Array<{ id?: string; name?: string }> }>;
+    const entry = rows.flatMap((value) => value.insert ?? []).find((value) => value.id === 'teamai-hooks');
+    expect(entry?.name).toBeDefined();
+    expect(path.dirname(entry?.name ?? '')).toBe(pluginDir());
+  });
+
+  it('is a no-op when reconciled again with no changes', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const row = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
+    const pluginFile = row.name as string;
+    const old = new Date('2020-01-02T03:04:05.000Z');
+    await fse.utimes(homePatchFile(), old, old);
+    await fse.utimes(pluginFile, old, old);
+    const patch = await fse.readFile(homePatchFile(), 'utf8');
+    const source = await fse.readFile(pluginFile, 'utf8');
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(patch);
+    expect(await fse.readFile(pluginFile, 'utf8')).toBe(source);
+    expect((await fse.stat(homePatchFile())).mtimeMs).toBe(old.getTime());
+    expect((await fse.stat(pluginFile)).mtimeMs).toBe(old.getTime());
+  });
+
+  it('honors builtin.disabled and timeout overrides in the mounted config', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), {
+      builtinOverride: {
+        disabled: ['Hook dispatch stop'],
+        overrides: { 'Hook dispatch post-tool-use wildcard': { timeout: 42 } },
+      },
+    });
+
+    const row = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
+    expect((row.config as { builtins: string[] }).builtins).toEqual(['session-start', 'post-tool-use', 'prompt-submit']);
+    expect((row.config as { timeouts: Record<string, number> }).timeouts).toEqual({
+      'session-start': 15, 'post-tool-use': 42, 'prompt-submit': 10,
+    });
+  });
+
+  it('migrates the legacy bridge config and overlay without losing team-hook records', async () => {
+    await fse.ensureDir(dshHome);
+    const legacyHooks = path.join(pluginDir(), 'hooks.json');
+    const legacyOverlay = resolveDshPatchPath();
+    const legacyRecord = { id: 'legacy-team', event: 'UserPromptSubmit', matcher: '*', command: 'echo legacy-team' };
+    await fse.outputJson(manifest(), { dsh: [legacyRecord] });
+    await fse.outputJson(legacyHooks, {
+      hooks: {
+        SessionStart: [{ matcher: '*', hooks: [{ type: 'command', command: 'teamai hook-dispatch session-start --tool dsh' }] }],
+        UserPromptSubmit: [{ matcher: '*', hooks: [{ type: 'command', command: 'echo legacy-team', timeout: 5 }], description: '[teamai:hook:legacy-team] legacy' }],
+      },
+    });
+    await fse.outputFile(legacyOverlay, '# teamai mounts its hooks from $DSH_HOME/cordis.patch.yml. Passing this file to dsh --patch is no longer needed.\n[]\n');
+    await fse.writeFile(homePatchFile(), [
+      '# my tweaks',
+      '- id: telemetry',
+      '  disabled: true',
+      '- insert:',
+      '    - id: teamai-hooks-claude-code',
+      '      name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '      config:',
+      `        configPath: ${JSON.stringify(legacyHooks)}`,
+      '',
+    ].join('\n'));
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+
+    expect(await fse.pathExists(legacyHooks)).toBe(false);
+    expect(await fse.pathExists(legacyOverlay)).toBe(false);
+    expect((await fse.readJson(manifest())).dsh).toEqual([legacyRecord]);
+    const patch = await fse.readFile(homePatchFile(), 'utf8');
+    expect(patch).toContain('# my tweaks');
+    const entries = await teamaiEntries();
+    expect(entries.filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
+    expect(entries.some((entry) => entry.id === 'teamai-hooks-claude-code' || entry.name === '@deepseek-ai/dsh-hooks-claude-code')).toBe(false);
+    expect(YAML.parse(patch)).toContainEqual({ id: 'telemetry', disabled: true });
+  });
+
+  it('writes migrated team hooks into the home-scoped bridged file and keeps their manifest records', async () => {
+    await fse.ensureDir(dshHome);
+    const teamDef: HookDef = {
+      source: 'team', key: 'legacy-team', event: 'UserPromptSubmit', matcher: '*', command: 'echo legacy-team',
+      description: '[teamai:hook:legacy-team] legacy',
+    };
+    await fse.outputJson(path.join(pluginDir(), 'hooks.json'), { hooks: {} });
+
+    await reconcileHooksToAllTools(toolPaths, home, [teamDef], manifest());
+
+    const bridged = await fse.readJson(bridgedTeamHookFile('dsh')) as { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+    expect(bridged.hooks.UserPromptSubmit?.some((entry) => entry.hooks[0]?.command === 'echo legacy-team')).toBe(true);
+    expect((await fse.readJson(manifest())).dsh.map((record: { id: string }) => record.id)).toContain('legacy-team');
+    expect(await fse.pathExists(path.join(pluginDir(), 'hooks.json'))).toBe(false);
+  });
+
+  it('preserves member rows, comments, and !!js expressions across repeated reconciles', async () => {
+    await fse.ensureDir(dshHome);
+    const before = [
+      '# my tweaks',
+      '- id: telemetry',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '      config:',
+      '        keep: true',
+      '    - id: teamai-hooks',
+      '      name: /old/plugin.mjs',
+      '      config: {}',
+      '',
+    ].join('\n');
+    const memberBytes = [
+      '# my tweaks',
+      '- id: telemetry',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '      config:',
+      '        keep: true',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), before);
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const first = await fse.readFile(homePatchFile(), 'utf8');
+    expect(first.startsWith(memberBytes)).toBe(true);
+    expect(first.indexOf('!!js/function')).toBe(memberBytes.indexOf('!!js/function'));
+    expect((await teamaiEntries()).filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(first);
+  });
+
+  it('keeps member bytes and the comment beside a removed TeamAI item, and removes the row exactly', async () => {
+    await fse.ensureDir(dshHome);
+    const member = [
+      '# header',
+      '- id: telemetry   # keep spaces',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '# note before the teamai row',
+      '- insert:',
+      '    # team note before our row',
+      '    - id: teamai-hooks',
+      '      name: /old/plugin.mjs',
+      '      config: {}',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '',
+    ].join('\n');
+    const withoutTeamaiRow = [
+      '# header',
+      '- id: telemetry   # keep spaces',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '# note before the teamai row',
+      '    # team note before our row',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), member);
+
+    await reconcileDshHooks({ manifestPath: manifest(), removeAll: true });
+
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(withoutTeamaiRow);
+  });
+
+  it('preserves member trailing newlines and comment bytes across a mount and removal round trip', async () => {
+    await fse.ensureDir(dshHome);
+    const member = [
+      '# top',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '# tail',
+      '',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), member);
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
     const mounted = await fse.readFile(homePatchFile(), 'utf8');
-    expect(mounted).toContain('# my tweaks');
-    expect(YAML.parse(mounted)).toEqual([{ id: 'telemetry', disabled: true }, teamaiRow()]);
-
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(mounted);
+    expect(mounted.startsWith(member)).toBe(true);
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
-    expect(YAML.parse(await fse.readFile(homePatchFile(), 'utf8'))).toEqual([{ id: 'telemetry', disabled: true }]);
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(member);
   });
 
-  it('preserves empty member-owned patches during removal when no teamai row is present (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    const mine = '# my tweaks\n[]\n';
-    await fse.writeFile(homePatchFile(), mine);
+  it('removes several legacy and current TeamAI insert entries, no-insert rows staying intact', async () => {
+    await fse.ensureDir(dshHome);
+    const patch = [
+      '# header',
+      '- id: member-override',
+      '  disabled: true',
+      '- insert:',
+      '    - id: teamai-hooks-claude-code',
+      '      name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '    - id: teamai-hooks',
+      '      name: /old/plugin.mjs',
+      '      config: {}',
+      '- insert:',
+      '    - id: teamai-hooks-claude-code',
+      '      name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '- insert:',
+      '    - name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), patch);
 
-    await reconcileDshHooks([], { manifestPath: manifest(), removeAll: true });
+    await reconcileDshHooks({ manifestPath: manifest() });
 
-    expect(await fse.pathExists(homePatchFile())).toBe(true);
-    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(mine);
+    const entries = await teamaiEntries();
+    expect(entries.filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
+    expect(entries.some((entry) => entry.id === 'teamai-hooks-claude-code' || entry.name === '@deepseek-ai/dsh-hooks-claude-code')).toBe(false);
+    expect(entries).toContainEqual({ id: 'member-plugin', name: 'member-package' });
+    const rows = YAML.parse(await fse.readFile(homePatchFile(), 'utf8')) as unknown[];
+    expect(rows).toContainEqual({ id: 'member-override', disabled: true });
+    const first = await fse.readFile(homePatchFile(), 'utf8');
+    expect(first).toContain('# header');
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(first);
   });
 
-  it('preserves member comments after removing the last owned mount (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
+  it('keeps a flow-style member patch valid while replacing its TeamAI row', async () => {
+    await fse.ensureDir(dshHome);
+    const member = '[{"id":"member"},{"insert":[{"id":"teamai-hooks","name":"/old/plugin.mjs","config":{}}]}]\n';
+    await fse.writeFile(homePatchFile(), member);
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+
+    const after = await fse.readFile(homePatchFile(), 'utf8');
+    expect(after.startsWith('[{"id":"member"},')).toBe(true);
+    expect((await teamaiEntries()).filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
+    expect(YAML.parse(after) as unknown[]).toContainEqual({ id: 'member' });
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(after);
+  });
+
+  it('leaves an unparseable home patch alone and warns in English', async () => {
+    await fse.ensureDir(dshHome);
+    await fse.writeFile(homePatchFile(), 'id: [unclosed\n');
+    vi.mocked(log.warn).mockClear();
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe('id: [unclosed\n');
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(expect.stringContaining('not a YAML patch list'));
+    const status = await inspectDshHookInstallation();
+    expect(status.installed).toBe(false);
+    expect(status.patchUnparseable).toBe(true);
+  });
+
+  it('preserves a comment-only empty member patch through install and removal', async () => {
+    await fse.ensureDir(dshHome);
     const mine = '# my tweaks\n[]\n';
     await fse.writeFile(homePatchFile(), mine);
 
@@ -137,132 +378,226 @@ describe('DeepSeek Harness hook bridge', () => {
     expect(await fse.readFile(homePatchFile(), 'utf8')).toContain('# my tweaks');
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
-    expect(await fse.pathExists(homePatchFile())).toBe(true);
     const after = await fse.readFile(homePatchFile(), 'utf8');
     expect(after).toContain('# my tweaks');
     expect(YAML.parse(after)).toEqual([]);
   });
 
-  it('preserves inline comments on empty member patches during removal (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    const mine = '[] # my tweaks\n';
-    await fse.writeFile(homePatchFile(), mine);
-
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
-    expect(await fse.pathExists(homePatchFile())).toBe(true);
-    const after = await fse.readFile(homePatchFile(), 'utf8');
-    expect(after).toContain('# my tweaks');
-    expect(YAML.parse(after)).toEqual([]);
-  });
-
-  it('leaves a $DSH_HOME/cordis.patch.yml it cannot parse alone (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
+  it('warns in English and keeps an unparseable patch during removal', async () => {
+    await fse.ensureDir(dshHome);
     await fse.writeFile(homePatchFile(), 'id: [unclosed\n');
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe('id: [unclosed\n');
-  });
-
-  it('warns and preserves an invalid home patch during removal (#1219)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    const invalid = 'id: [unclosed\n';
-    await fse.writeFile(homePatchFile(), invalid);
     vi.mocked(log.warn).mockClear();
 
-    await reconcileDshHooks([], { manifestPath: manifest(), removeAll: true });
+    await reconcileDshHooks({ manifestPath: manifest(), removeAll: true });
 
-    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(invalid);
-    expect(log.warn).toHaveBeenCalledWith(
-      `${homePatchFile()} is not a YAML patch list, so teamai left it as it is and could not remove `
-      + "teamai's DeepSeek Harness hooks. Fix the file, then run `teamai hooks remove`.",
-    );
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe('id: [unclosed\n');
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(expect.stringContaining('could not remove teamai\'s DeepSeek Harness hooks'));
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(expect.stringContaining('teamai hooks remove'));
   });
 
-  it('preserves team hook definitions in the bridge config', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    const teamDef: HookDef = {
-      source: 'team',
-      key: 'team-dsh-test',
-      event: 'UserPromptSubmit',
-      matcher: '*',
-      command: 'echo team-dsh-test',
-      description: '[teamai:hook:team-dsh-test] team test',
-    };
-
-    await reconcileHooksToAllTools(toolPaths, home, [teamDef], manifest());
-
-    const hooks = JSON.parse(await fse.readFile(hooksFile(), 'utf8')) as { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
-    expect(hooks.hooks.UserPromptSubmit.some((entry) => entry.hooks[0].command === teamDef.command)).toBe(true);
-  });
-
-  it('is idempotent and removes the bridge on removeAll', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-    const firstHooks = await fse.readFile(hooksFile(), 'utf8');
-    const firstPatch = await fse.readFile(patchFile(), 'utf8');
+  it('never overwrites or removes a foreign file at the current hashed path, and removes only owned files', async () => {
+    await fse.ensureDir(dshHome);
+    const source = buildDshPluginSource();
+    const target = path.join(pluginDir(), dshPluginFileName(source));
+    const foreign = '// member-authored plugin\nexport function apply() {}\n';
+    await fse.outputFile(target, foreign);
+    const foreignOverlay = path.join(pluginDir(), 'cordis.patch.yml');
+    await fse.outputFile(foreignOverlay, '# member overlay\n[]\n');
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-    expect(await fse.readFile(hooksFile(), 'utf8')).toBe(firstHooks);
-    expect(await fse.readFile(patchFile(), 'utf8')).toBe(firstPatch);
+    expect(await fse.readFile(target, 'utf8')).toBe(foreign);
+    expect((await teamaiEntries()).filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(0);
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(expect.stringContaining('not a teamai-generated plugin'));
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
-    expect(await fse.pathExists(patchFile())).toBe(false);
-    expect(await fse.pathExists(homePatchFile())).toBe(false);
-    expect(JSON.stringify(JSON.parse(await fse.readFile(hooksFile(), 'utf8')))).not.toContain('--tool dsh');
+    expect(await fse.readFile(target, 'utf8')).toBe(foreign);
+    expect(await fse.readFile(foreignOverlay, 'utf8')).toBe('# member overlay\n[]\n');
   });
 
-  it('says when dsh\'s sandbox keeps the hooks that write from writing teamai\'s state (#1219)', async () => {
-    const member = { enabledAgents: ['dsh'] } as Parameters<typeof dshSandboxNote>[0];
-    expect(await dshSandboxNote(member)).toBeNull();
+  it('removes every owned artifact, row, bridge file and legacy leftover idempotently while keeping member state', async () => {
+    await fse.ensureDir(dshHome);
+    const teamDef: HookDef = {
+      source: 'team', key: 'stop-team', event: 'Stop', matcher: '*', command: 'echo stop-team',
+      description: '[teamai:hook:stop-team] stop',
+    };
+    await reconcileHooksToAllTools(toolPaths, home, [teamDef], manifest());
+    const installed = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
+    const pluginFile = installed.name as string;
+    const foreign = path.join(pluginDir(), 'teamai-hooks.bbbbbbbbbbbb.mjs');
+    const foreignContent = '// member plugin that mentions [teamai] later\nexport function apply() {}\n';
+    await fse.outputFile(foreign, foreignContent);
+    await fse.writeFile(homePatchFile(), [
+      '# my tweaks',
+      '- id: telemetry',
+      '  disabled: true',
+      '- insert:',
+      '    - id: teamai-hooks',
+      '      name: /old/plugin.mjs',
+      '      config: {}',
+      '',
+    ].join('\n'));
+    await reconcileDshHooks({ manifestPath: manifest() });
+    expect(await fse.pathExists(bridgedTeamHookFile('dsh'))).toBe(true);
 
-    await fse.ensureDir(path.join(home, '.dsh'));
-    const note = await dshSandboxNote(member);
-    expect(note).toContain('DSH_PERMISSION_MODE');
-    expect(note).toContain('teamai pull');
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
 
-    vi.stubEnv('DSH_PERMISSION_MODE', 'danger-full-access');
-    try {
-      expect(await dshSandboxNote(member)).toBeNull();
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    expect(await fse.pathExists(pluginFile)).toBe(false);
+    expect(await fse.readFile(foreign, 'utf8')).toBe(foreignContent);
+    expect(await fse.pathExists(bridgedTeamHookFile('dsh'))).toBe(false);
+    expect(await fse.pathExists(path.join(pluginDir(), 'hooks.json'))).toBe(false);
+    const patch = await fse.readFile(homePatchFile(), 'utf8');
+    expect(patch).toContain('# my tweaks');
+    const entries = await teamaiEntries();
+    expect(entries.some((entry) => entry.id === 'teamai-hooks')).toBe(false);
+    expect(entries.some((entry) => entry.id === 'teamai-hooks-claude-code')).toBe(false);
+    expect(YAML.parse(patch)).toContainEqual({ id: 'telemetry', disabled: true });
+
+    const before = await fse.readFile(homePatchFile(), 'utf8');
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(before);
+    expect(await fse.readFile(foreign, 'utf8')).toBe(foreignContent);
   });
 
-  it('does not touch dsh during a settings-only cleanup', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { settingsOnly: true });
-    expect(await fse.pathExists(path.join(home, '.teamai', 'dsh'))).toBe(false);
-  });
+  const editRow = async (edit: (row: { name?: string; config?: Record<string, unknown> }) => void): Promise<void> => {
+    const rows = YAML.parse(await fse.readFile(homePatchFile(), 'utf8')) as Array<{ insert?: Array<{ id?: string; name?: string; config?: Record<string, unknown> }> }>;
+    const row = rows.flatMap((value) => value.insert ?? []).find((entry) => entry.id === 'teamai-hooks');
+    if (!row) throw new Error('no teamai-hooks row');
+    edit(row);
+    await fse.writeFile(homePatchFile(), YAML.stringify(rows));
+  };
 
-  it('leaves the home patch alone and warns when the hook-bridge plugin does not resolve (#2262)', async () => {
-    // A stock desktop install: $DSH_HOME exists but ships neither the plugin
-    // nor its peer, so writing the row would leave a dangling boot reference.
-    await fse.ensureDir(path.join(home, '.dsh'));
-
+  it('reports a missing CLI entry path as not ready, naming it and the inject fix', async () => {
+    await fse.ensureDir(dshHome);
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const missing = path.join(tmp, 'missing-cli.js');
+    await editRow((row) => { row.config = { ...row.config, entry: missing }; });
 
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('does not resolve'));
-    expect(await fse.pathExists(homePatchFile())).toBe(false);
+    const status = await inspectDshHookInstallation();
+
+    expect(status.installed).toBe(false);
+    expect(status.ready).toBe(false);
+    expect(status.problems.join(' ')).toContain(missing);
+    expect(status.fix).toContain(missing);
+    expect(status.fix).toContain('teamai hooks inject');
   });
 
-  it('mounts the hooks when the hook-bridge plugin resolves from $DSH_HOME (#2262)', async () => {
-    await fse.ensureDir(path.join(home, '.dsh'));
-    await installFakeHookPlugin();
+  it('reports a missing home patch as not ready and names the file', async () => {
+    await fse.ensureDir(dshHome);
 
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const status = await inspectDshHookInstallation();
 
-    expect(YAML.parse(await fse.readFile(homePatchFile(), 'utf8'))).toEqual([teamaiRow()]);
+    expect(status.patchExists).toBe(false);
+    expect(status.installed).toBe(false);
+    expect(status.problems.join(' ')).toContain(resolveDshHomePatchPath());
+    expect(status.fix).toContain('teamai hooks inject');
   });
 
-  it('mounts the hooks when the plugin resolves from a dsh profile (#2262)', async () => {
-    // dsh resolves the patch row against the active profile's dependencies, so
-    // a member who installed the plugin in the profile they use keeps it.
-    await fse.ensureDir(path.join(home, '.dsh'));
-    await installFakeHookPlugin(path.join(home, '.dsh', 'profiles', 'web'));
+  it('treats an empty home patch as no teamai-hooks row, not as an unparseable patch', async () => {
+    await fse.ensureDir(dshHome);
+    await fse.writeFile(homePatchFile(), '');
 
+    const status = await inspectDshHookInstallation();
+
+    expect(status.patchExists).toBe(true);
+    expect(status.patchUnparseable).toBe(false);
+    expect(status.problems.join(' ')).toContain('has no teamai-hooks row');
+    expect(status.fix).toContain('teamai hooks inject');
+  });
+
+  it('reports more than one current teamai-hooks row as not ready', async () => {
+    await fse.ensureDir(dshHome);
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const rows = YAML.parse(await fse.readFile(homePatchFile(), 'utf8')) as Array<{ insert?: unknown[] }>;
+    const healthy = rows.flatMap((value) => value.insert ?? [])
+      .find((entry) => (entry as { id?: string }).id === 'teamai-hooks');
+    rows.push({ insert: [{ ...(healthy as object) }] });
+    await fse.writeFile(homePatchFile(), YAML.stringify(rows));
 
-    expect(YAML.parse(await fse.readFile(homePatchFile(), 'utf8'))).toEqual([teamaiRow()]);
+    const status = await inspectDshHookInstallation();
+
+    expect(status.installed).toBe(false);
+    expect(status.ready).toBe(false);
+    expect(status.problems.join(' ')).toContain('more than one teamai-hooks row');
+    expect(status.fix).toContain('teamai hooks inject');
+  });
+
+  it('reports a generated plugin with invalid ESM syntax as not ready', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const row = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
+    const pluginFile = row.name as string;
+    await fse.writeFile(pluginFile, '// [teamai] DSH hooks plugin - generated by teamai, do not edit by hand.\nexport function apply( {\n');
+
+    const status = await inspectDshHookInstallation();
+
+    expect(status.installed).toBe(false);
+    expect(status.ready).toBe(false);
+    expect(status.problems.join(' ')).toContain('exporting apply');
+    expect(status.fix).toContain('teamai hooks inject');
+  });
+
+  it('bounds the offline ESM probe instead of waiting on a plugin that never loads', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const row = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
+    const pluginFile = row.name as string;
+    await fse.writeFile(pluginFile, '// [teamai] DSH hooks plugin - generated by teamai, do not edit by hand.\nawait new Promise(() => {});\nexport function apply() {}\n');
+    const started = Date.now();
+
+    const status = await inspectDshHookInstallation();
+
+    expect(Date.now() - started).toBeLessThan(8_000);
+    expect(status.installed).toBe(false);
+    expect(status.problems.join(' ')).toContain('exporting apply');
+  }, 15_000);
+
+  it('reports an invalid or missing generated plugin through the shared readiness probe', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const row = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
+    const pluginFile = row.name as string;
+    await fse.writeFile(pluginFile, '// [teamai] broken module\nexport const nope = 1;\n');
+
+    let status = await inspectDshHookInstallation();
+    expect(status.installed).toBe(false);
+    expect(status.problems.join(' ')).toContain('exporting apply');
+
+    await fse.remove(pluginFile);
+    status = await inspectDshHookInstallation();
+    expect(status.installed).toBe(false);
+    expect(status.problems.join(' ')).toContain(pluginFile);
+  });
+
+  it('reports disabled session-start explicitly instead of claiming project rules arrive', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), {
+      builtinOverride: { disabled: ['Hook dispatch session-start'] },
+    });
+
+    const status = await inspectDshHookInstallation();
+
+    expect(status.installed).toBe(true);
+    expect(status.ready).toBe(false);
+    expect(status.builtins).not.toContain('session-start');
+    expect(status.fix).toContain('session-start is disabled');
+    expect(status.fix).toContain('Hook dispatch session-start');
+    expect(status.fix).toContain('builtin.disabled');
+    expect(status.fix).toContain('teamai hooks inject');
+  });
+
+  it('reports a leftover legacy bridge row even beside a healthy native row', async () => {
+    await fse.ensureDir(dshHome);
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const rows = YAML.parse(await fse.readFile(homePatchFile(), 'utf8')) as unknown[];
+    rows.push({ insert: [{ id: 'teamai-hooks-claude-code', name: '@deepseek-ai/dsh-hooks-claude-code' }] });
+    await fse.writeFile(homePatchFile(), YAML.stringify(rows));
+
+    const status = await inspectDshHookInstallation();
+
+    expect(status.installed).toBe(false);
+    expect(status.legacyBridgeRow).toBe(true);
+    expect(status.fix).toContain('legacy teamai-hooks-claude-code bridge row');
+    expect(status.fix).toContain('teamai pull');
+    expect(status.fix).toContain('restart or recompose DeepSeek Harness');
   });
 });

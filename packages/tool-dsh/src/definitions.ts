@@ -9,7 +9,7 @@ export const tools = {
     skills: { user: [{ base: 'home', path: '.dsh/skills', evidence: 'verified' }], project: 'unknown' },
     rules: {
       user: { channel: 'inline', label: 'DeepSeek Harness AGENTS.md' },
-      project: { channel: 'session-hook', probe: 'dsh-session-start', evidence: 'source' },
+      project: { channel: 'session-hook', probe: 'dsh-session-start', evidence: 'verified' },
     },
     blocks: {
       user: { channel: 'file', file: { in: 'home', path: '.dsh/AGENTS.md' }, reads: [{ base: 'home', path: '.dsh/AGENTS.md', evidence: 'source' }] },
@@ -22,7 +22,7 @@ export const tools = {
       user: { format: 'dsh', reads: [{ base: 'home', path: '.dsh/cordis.patch.yml', evidence: 'source' }] },
       project: 'none',
     },
-    hooks: { user: { channel: 'adapter', adapter: 'dsh-hooks', evidence: 'source' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
+    hooks: { user: { channel: 'adapter', adapter: 'dsh-hooks', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: 'none',
     launch: 'none',
     autoCompact: 'dsh',
@@ -40,7 +40,7 @@ export const tools = {
       tokens: { cell: '+s', note: 'zstd session files need a newer Node than 20' },
       aiBackend: '+s',
       sessionJudge: { cell: '◐s', note: 'the subagent tool with the fresh spawn backend, not fork; the minimal preset leaves it out; not run' },
-      agentHooks: '—t',
+      agentHooks: { cell: '✓s', note: "runs from teamai's team-hook bridge, which can block a tool call; DSH's Cordis plugin source" },
     },
   },
 } as const satisfies Record<string, ToolDescriptor>;

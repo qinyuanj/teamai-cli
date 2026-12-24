@@ -154,8 +154,8 @@ describe('the team hooks a bridge runs', () => {
     });
 
   it('only the adapter tools run team hooks through the bridge', () => {
-    expect(['opencode', 'omp', 'pi', 'openclaw', 'kiro', 'hermes'].filter(isBridgedTeamHookTool)).toHaveLength(6);
-    expect(['claude', 'codex', 'cursor', 'dsh', 'joycode', 'trae', 'my-tool'].filter(isBridgedTeamHookTool)).toEqual([]);
+    expect(['opencode', 'omp', 'pi', 'openclaw', 'kiro', 'hermes', 'dsh'].filter(isBridgedTeamHookTool)).toHaveLength(7);
+    expect(['claude', 'codex', 'cursor', 'joycode', 'trae', 'my-tool'].filter(isBridgedTeamHookTool)).toEqual([]);
   });
 
   it('a hand-edited file that is not a hook file runs nothing, and says how to fix it', async () => {
@@ -285,5 +285,138 @@ describe('pull delivers the team hooks to a bridged tool', () => {
 
     expect(JSON.parse((await runBridgedTeamHooks('omp', 'PreToolUse', bash('rm -rf build'))).stdout)).toEqual({ block: 'No rm -rf' });
     expect(JSON.parse((await runBridgedTeamHooks('omp', 'PreToolUse', bash('jj push -f'))).stdout)).toEqual({ block: 'Use --force-with-lease' });
+  });
+});
+
+describe('DSH bridged team hooks', () => {
+  const originalHome = process.env.HOME;
+  let root: string;
+  let project: string;
+  let script: string;
+  let seen: string;
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-dsh-bridged-')));
+    process.env.HOME = path.join(root, 'home');
+    project = path.join(root, 'project');
+    fs.mkdirSync(project, { recursive: true });
+    script = path.join(root, 'hook.cjs');
+    seen = path.join(root, 'seen.json');
+    fs.writeFileSync(script, [
+      "const fs = require('node:fs');",
+      "const [mode, out] = process.argv.slice(2);",
+      "const input = fs.readFileSync(0, 'utf8');",
+      "if (out && mode !== 'reply') fs.writeFileSync(out, input);",
+      "if (mode === 'block') process.stdout.write(JSON.stringify({ decision: 'block', reason: 'blocked by test hook' }) + '\\n');",
+      "if (mode === 'context') process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'context from test hook' } }) + '\\n');",
+      "if (mode === 'team-context') process.stdout.write(JSON.stringify({ context: 'team context from test hook' }) + '\\n');",
+      "if (mode === 'plain') process.stdout.write('plain context from test hook\\n');",
+      "if (mode === 'reply') process.stdout.write(fs.readFileSync(out, 'utf8'));",
+      '',
+    ].join('\n'));
+  });
+
+  afterEach(() => {
+    process.env.HOME = originalHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const quote = (value: string) => `"${value}"`;
+  const command = (mode: string, out?: string) => ['node', quote(script), mode, ...(out ? [quote(out)] : [])].join(' ');
+  const entry = (hookCommand: string, matcher = '*', id = 'team') => ({
+    matcher, hooks: [{ type: 'command', command: hookCommand }], description: `[teamai:hook:${id}]`,
+  });
+  const install = (hooks: Record<string, unknown[]>) => {
+    const file = bridgedTeamHookFile('dsh');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ hooks }));
+  };
+
+
+  it.each([
+    ['bash', 'Bash'], ['pwsh', 'Bash'], ['read', 'Read'], ['write', 'Write'], ['edit', 'Edit'],
+    ['apply_patch', 'Edit'], ['glob', 'Glob'], ['grep', 'Grep'], ['web_search', 'WebSearch'],
+    ['web_fetch', 'WebFetch'], ['subagent', 'Task'], ['skill', 'Skill'], ['run_code', 'run_code'],
+  ])('maps DSH tool %s to Claude tool %s for matching and the hook payload', async (dshTool, claudeTool) => {
+    install({ PreToolUse: [entry(command('block', seen), claudeTool)] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'PreToolUse', JSON.stringify({ cwd: project, tool_name: dshTool, tool_input: { command: 'ls' } }));
+
+    expect(JSON.parse(reply.stdout)).toEqual({ block: 'blocked by test hook' });
+    expect(JSON.parse(fs.readFileSync(seen, 'utf8')).tool_name).toBe(claudeTool);
+  });
+
+  it('returns a UserPromptSubmit block to the host', async () => {
+    install({ UserPromptSubmit: [entry(command('block'))] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'UserPromptSubmit', JSON.stringify({ cwd: project, prompt: 'fix it' }));
+
+    expect(reply).toEqual({ code: 0, stdout: JSON.stringify({ block: 'blocked by test hook' }), stderr: '' });
+  });
+
+  it('returns PostToolUse block feedback and context together', async () => {
+    install({ PostToolUse: [entry(command('block'), 'Bash', 'tests-next'), entry(command('context'), 'Bash', 'lint-next')] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'PostToolUse', JSON.stringify({ cwd: project, tool_name: 'bash', tool_input: {} }));
+
+    expect(JSON.parse(reply.stdout)).toEqual({ block: 'blocked by test hook', context: 'context from test hook' });
+  });
+
+  it('does not inject plain PostToolUse stdout as context', async () => {
+    install({ PostToolUse: [entry(command('plain'))] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'PostToolUse', JSON.stringify({ cwd: project, tool_name: 'edit', tool_input: {} }));
+
+    expect(reply).toEqual({ code: 0, stdout: '', stderr: '' });
+  });
+
+  it.each([
+    ['hookSpecificOutput.additionalContext', 'context', 'context from test hook'],
+    ['top-level context', 'team-context', 'team context from test hook'],
+  ])('keeps explicit JSON PostToolUse %s as context', async (_shape, mode, text) => {
+    install({ PostToolUse: [entry(command(mode))] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'PostToolUse', JSON.stringify({ cwd: project, tool_name: 'edit', tool_input: {} }));
+
+    expect(JSON.parse(reply.stdout)).toEqual({ context: text });
+  });
+
+  it('returns a Stop block to the host', async () => {
+    install({ Stop: [entry(command('block'))] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'Stop', JSON.stringify({ cwd: project }));
+
+    expect(reply).toEqual({ code: 0, stdout: JSON.stringify({ block: 'blocked by test hook' }), stderr: '' });
+  });
+
+  it.each([
+    ['obj.block string', { block: 'block string' }, { block: 'block string' }],
+    ['obj.block true', { block: true }, { block: 'Blocked by team hook team' }],
+    ['decision block', { decision: 'block', reason: 'decision block' }, { block: 'decision block' }],
+    ['decision deny', { decision: 'deny', reason: 'decision deny' }, { block: 'decision deny' }],
+    ['permissionDecision deny', { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'permission deny' } }, { block: 'permission deny' }],
+    ['permissionDecision deny without reason', { hookSpecificOutput: { permissionDecision: 'deny' } }, { block: 'Blocked by team hook team' }],
+  ])('accepts the shared block shape: %s', async (_label, shape, expected) => {
+    const replyFile = path.join(root, 'reply.json');
+    fs.writeFileSync(replyFile, JSON.stringify(shape), 'utf8');
+    install({ PreToolUse: [entry(command('reply', replyFile), 'Bash')] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'PreToolUse', JSON.stringify({ cwd: project, tool_name: 'bash', tool_input: {} }));
+
+    expect(JSON.parse(reply.stdout)).toEqual(expected);
+  });
+
+  it.each([
+    ['hookSpecificOutput.additionalContext', { hookSpecificOutput: { additionalContext: 'specific context' } }, 'specific context'],
+    ['top-level additionalContext', { additionalContext: 'outer context' }, 'outer context'],
+    ['top-level context', { context: 'team context' }, 'team context'],
+  ])('accepts the shared context shape: %s', async (_label, shape, expected) => {
+    const replyFile = path.join(root, 'reply.json');
+    fs.writeFileSync(replyFile, JSON.stringify(shape), 'utf8');
+    install({ PostToolUse: [entry(command('reply', replyFile), 'Bash')] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'PostToolUse', JSON.stringify({ cwd: project, tool_name: 'bash', tool_input: {} }));
+
+    expect(JSON.parse(reply.stdout)).toEqual({ context: expected });
   });
 });

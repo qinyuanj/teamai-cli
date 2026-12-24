@@ -284,8 +284,8 @@ const ROWS: readonly (FilesRow | OtherRow)[] = [
     tool: 'openclaw', scope: 'user', existingDirs: ['~/.openclaw'], installed: { probe: '~/.openclaw/workspace', met: false },
     writes: [], reads: [], source: 'no OpenClaw workspace: nothing loads a hook teamai would write',
   },
-  adapter('dsh', 'user', '~/.teamai/dsh', '~/.dsh', { source: 'dsh-hooks.ts: the bridge config teamai mounts through $DSH_HOME/cordis.patch.yml (#1219, #1223)' }),
-  adapter('dsh', 'user', '~/.teamai/dsh', '/dsh', { env: { DSH_HOME: '/dsh' }, source: 'dsh config.ts dshHome: DSH_HOME moves the home, not teamai\'s bridge config' }),
+  adapter('dsh', 'user', '~/.teamai/dsh', '~/.dsh', { source: 'dsh-hooks.ts: the hashed native plugin teamai mounts through $DSH_HOME/cordis.patch.yml' }),
+  adapter('dsh', 'user', '~/.teamai/dsh', '/dsh', { env: { DSH_HOME: '/dsh' }, source: 'dsh config.ts dshHome: DSH_HOME moves the home, not teamai\'s adapter data directory' }),
   {
     tool: 'my-tool', scope: 'user', existingDirs: ['~/.my-tool'], installed: { probe: '~/.my-tool', met: true },
     install: { toolPaths: { 'my-tool': { skills: '.my-tool/skills', settings: '.my-tool/settings.json' } } },

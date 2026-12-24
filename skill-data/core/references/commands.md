@@ -362,7 +362,8 @@ Generated: do not edit by hand. Regenerate with
   - `teamai hooks list` — List hook install status + effective built-in (A) and team (B) hooks
   - `teamai hooks inject` — Inject teamai hooks into all AI tool settings
     - `--silent` — Silent mode (suppress success message)
-  - `teamai hooks remove` — Remove teamai hooks from all AI tool settings
+  - `teamai hooks remove` — Remove teamai hooks from all AI tool settings, or only from one tool
+    - `--tool <tool>` — Only remove hooks for this tool, such as dsh; omit to remove from every configured tool
 
 ## mcp
 

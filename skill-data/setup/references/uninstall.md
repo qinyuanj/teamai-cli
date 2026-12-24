@@ -119,8 +119,8 @@ and give it your team repo URL."*
   its ownership record and shared data directory, even for the last tool.
 - Project uninstall keeps a tool's machine-wide hooks (the Codex family's and
   Copilot's user hooks, the Pi and Oh My Pi extensions, OpenCode's user
-  plugin, the Kiro, Antigravity, OpenClaw and DeepSeek Harness hooks, and the
-  Hermes plugin) while the user scope, the HTTP agent or another project on
+  plugin, the Kiro, Antigravity and OpenClaw hooks, the DeepSeek Harness plugin,
+  and the Hermes plugin) while the user scope, the HTTP agent or another project on
   this machine may run that tool, a project whose config does not parse
   included, and names them; with none, it removes them.
   `uninstall --agent <tool>` keeps them. The built-ins in a tool's home

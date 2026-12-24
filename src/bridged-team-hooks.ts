@@ -1,6 +1,6 @@
 /**
  * Team hooks for the tools whose hosts cannot run a Claude hook file
- * (OpenCode, OMP, Pi, Kiro, Hermes, OpenClaw, Antigravity CLI).
+ * (OpenCode, OMP, Pi, Kiro, Hermes, OpenClaw, Antigravity CLI, DeepSeek Harness).
  *
  * teamai keeps each such tool's team hooks in a Claude-shaped file of its own
  * (`~/.teamai/team-hooks/<tool>.json`), written by the same reconcile, records
@@ -19,7 +19,7 @@ import { HookStdinSchema, stdinString, type HookStdin } from './hook-dispatch.js
 import { type HookAdapterId } from '@teamai/tool-core/definition';
 import { channelsOf } from './tool-registry.js';
 import { areTeamHooksDisabled, getTeamaiHomeDir, TEAMAI_AGENT_HOOK_PREFIX } from './types.js';
-import { JsonValueSchema } from '@teamai/shared/json';
+import { decodeHookBlock, decodeHookContext, decodeTeamContext } from './dsh-plugin-runtime.js';
 import { readJsonObject } from './utils/fs.js';
 import { log } from '@teamai/shared/log';
 
@@ -36,6 +36,15 @@ interface Bridge {
   reply: ReplyFormat;
   /** The host's tool names, as Claude names them, so a team's `matcher: Bash` selects the host's shell tool. */
   tools: Readonly<Record<string, string>>;
+  /** Events whose block decision the host reads; PreToolUse alone unless the host carries the rest. */
+  blockEvents?: ReadonlySet<string>;
+  /** Events whose explicit context decision the host reads; SessionStart and UserPromptSubmit unless the host carries more. */
+  contextEvents?: ReadonlySet<string>;
+}
+
+interface BridgeBlockReply {
+  block: string;
+  context?: string;
 }
 
 /** Which hook adapters run the team hooks through this bridge: DSH's host plugin runs its Claude file itself. */
@@ -75,7 +84,17 @@ const BRIDGES: Readonly<Record<HookAdapterId, Bridge | null>> = {
   // agy's one hooks.json entry per event runs the dispatcher, which hands the bridge a payload that already names
   // agy's tools as Claude does (agy-hook-io.ts) and turns its reply into agy's.
   'agy-hooks': { reply: 'bridge', tools: {} },
-  'dsh-hooks': null,
+  // DSH's generated Cordis plugin reads blocks on every lifecycle event and context on prompts and tool results;
+  // only SessionStart and UserPromptSubmit treat plain stdout as context.
+  'dsh-hooks': {
+    reply: 'bridge',
+    tools: {
+      bash: 'Bash', pwsh: 'Bash', read: 'Read', write: 'Write', edit: 'Edit', apply_patch: 'Edit',
+      glob: 'Glob', grep: 'Grep', web_search: 'WebSearch', web_fetch: 'WebFetch', subagent: 'Task', skill: 'Skill',
+    },
+    blockEvents: new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']),
+    contextEvents: new Set(['SessionStart', 'UserPromptSubmit', 'PostToolUse']),
+  },
 };
 
 /** The Claude events a bridge runs team hooks on. A team hook on another event does not reach these tools. */
@@ -222,69 +241,60 @@ function claudePayload(tool: string, event: string, host: HookStdin, bridge: Bri
 }
 
 /** What the team hooks decided for the host. */
-type Decision = { kind: 'block'; reason: string } | { kind: 'context'; text: string } | { kind: 'none' };
+type Decision = { kind: 'block'; reason: string; context?: string } | { kind: 'context'; text: string } | { kind: 'none' };
 
-/** Events whose plain stdout Claude adds to the model's context. */
+/** Events whose plain stdout Claude adds to the model's context. JSON context can arrive on any event the host reads. */
 const CONTEXT_EVENTS: ReadonlySet<string> = new Set(['SessionStart', 'UserPromptSubmit']);
 
 /** One hook's decision, read as Claude Code reads it: exit 2, a JSON decision, or context. */
-function decisionOf(event: string, run: HookRun, id: string): Decision {
+function decisionOf(event: string, run: HookRun, id: string, plainContext: boolean): Decision {
   if (run.code === 2) return { kind: 'block', reason: run.stderr.trim() || `Blocked by team hook ${id}` };
 
   if (run.code !== 0 || !run.stdout.trim()) return { kind: 'none' };
-  let json: HookOutput | null = null;
+  let parsed: unknown;
+  let hasJson = false;
 
   try {
-    const parsed = HookOutputSchema.safeParse(JSON.parse(run.stdout));
-
-    if (parsed.success) json = parsed.data;
+    parsed = JSON.parse(run.stdout);
+    hasJson = true;
   } catch {
     // Plain text.
   }
 
-  if (json) return jsonDecisionOf(json, id);
+  // oxlint-disable-next-line teamai/no-runtime-typeof -- JSON.parse produces the boundary value; this is the contract object check
+  if (hasJson && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const reason = decodeHookBlock(parsed, `Blocked by team hook ${id}`);
+    const context = decodeHookContext(parsed) ?? decodeTeamContext(parsed);
 
-  return CONTEXT_EVENTS.has(event) ? { kind: 'context', text: run.stdout.trim() } : { kind: 'none' };
-}
+    if (reason !== undefined) return context === undefined ? { kind: 'block', reason } : { kind: 'block', reason, context };
 
-/** The fields of a hook's JSON output that decide; a `hookSpecificOutput` that is not an object counts as absent. */
-const HookOutputSchema = z.object({
-  decision: JsonValueSchema.optional(),
-  reason: JsonValueSchema.optional(),
-  hookSpecificOutput: z.object({
-    permissionDecision: JsonValueSchema.optional(),
-    permissionDecisionReason: JsonValueSchema.optional(),
-    additionalContext: JsonValueSchema.optional(),
-  }).optional().catch(undefined),
-});
+    if (context !== undefined) return { kind: 'context', text: context };
 
-type HookOutput = z.infer<typeof HookOutputSchema>;
-
-const NonEmptyTextSchema = z.string().min(1);
-
-/** The decision in a hook's JSON output: a block or deny, or additional context. */
-function jsonDecisionOf(json: HookOutput, id: string): Decision {
-  const specific = json.hookSpecificOutput;
-
-  if (json.decision === 'block' || specific?.permissionDecision === 'deny') {
-    const reason = NonEmptyTextSchema.safeParse(specific?.permissionDecisionReason ?? json.reason);
-
-    return { kind: 'block', reason: reason.success ? reason.data : `Blocked by team hook ${id}` };
+    return { kind: 'none' };
   }
 
-  const context = NonEmptyTextSchema.safeParse(specific?.additionalContext);
-
-  return context.success ? { kind: 'context', text: context.data } : { kind: 'none' };
+  return plainContext ? { kind: 'context', text: run.stdout.trim() } : { kind: 'none' };
 }
 
-/** The decisions merged for `event`: the first block of a PreToolUse, the contexts of a SessionStart or UserPromptSubmit. */
-function merge(event: string, decisions: readonly Decision[]): Decision {
-  if (event === 'PreToolUse') return decisions.find((d) => d.kind === 'block') ?? { kind: 'none' };
+/** The decisions merged for `event`, within what this host's bridge reads. */
+function merge(event: string, decisions: readonly Decision[], bridge: Bridge): Decision {
+  const allowBlock = bridge.blockEvents ? bridge.blockEvents.has(event) : event === 'PreToolUse';
+  const allowContext = bridge.contextEvents ? bridge.contextEvents.has(event) : CONTEXT_EVENTS.has(event);
+  const block = allowBlock ? decisions.find((d): d is Extract<Decision, { kind: 'block' }> => d.kind === 'block') : undefined;
 
-  if (!CONTEXT_EVENTS.has(event)) return { kind: 'none' };
-  const texts = decisions.flatMap((d) => d.kind === 'context' ? [d.text] : []);
+  const texts = allowContext
+    ? decisions.flatMap((d) => {
+      if (d.kind === 'context') return [d.text];
 
-  return texts.length ? { kind: 'context', text: texts.join('\n\n') } : { kind: 'none' };
+      return allowBlock && d.kind === 'block' && d.context !== undefined ? [d.context] : [];
+    })
+    : [];
+
+  const context = texts.length ? texts.join('\n\n') : undefined;
+
+  if (block) return context === undefined ? block : { ...block, context };
+
+  return context === undefined ? { kind: 'none' } : { kind: 'context', text: context };
 }
 
 /** What the dispatcher prints and exits with. */
@@ -303,7 +313,14 @@ function render(format: ReplyFormat, decision: Decision, stderr: string): Bridge
     case 'none': return { code, stdout: '', stderr };
     case 'block':
       switch (format) {
-        case 'bridge': return { code: 0, stdout: JSON.stringify({ block: decision.reason }), stderr };
+        case 'bridge': {
+          const reply: BridgeBlockReply = { block: decision.reason };
+
+          if (decision.context !== undefined) reply.context = decision.context;
+
+          return { code: 0, stdout: JSON.stringify(reply), stderr };
+        }
+
         case 'kiro': return { code: 2, stdout: '', stderr: `${stderr}${decision.reason}\n` };
         case 'hermes': return { code, stdout: JSON.stringify({ decision: 'block', reason: decision.reason }), stderr };
         default: {
@@ -352,8 +369,9 @@ async function runEvent(tool: string, event: string, teamHooks: TeamHooks, host:
     hook, run: await runHookCommand(hook.command, { cwd, timeout: hook.timeout, stdin: JSON.stringify(payload) }),
   })));
 
-  const decided = runs.map(({ hook, run }) => ({ hook, run, decision: decisionOf(event, run, hook.id) }));
-  const decision = merge(event, decided.map((d) => d.decision));
+  const plainContext = CONTEXT_EVENTS.has(event);
+  const decided = runs.map(({ hook, run }) => ({ hook, run, decision: decisionOf(event, run, hook.id, plainContext) }));
+  const decision = merge(event, decided.map((d) => d.decision), bridge);
   let stderr = '';
 
   for (const d of decided) {
@@ -403,5 +421,5 @@ export async function runBridgedTeamHooks(tool: string, event: string, raw: stri
     stderr += ran.stderr;
   }
 
-  return render(bridge.reply, merge(event, decisions), stderr);
+  return render(bridge.reply, merge(event, decisions, bridge), stderr);
 }

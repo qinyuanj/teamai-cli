@@ -13,19 +13,11 @@ import { RulesHandler, ruleChannelNotes } from '../resources/rules.js';
 import { buildChecks, resolveDoctorContext } from '../doctor.js';
 import { detectProjectConfig } from '../config.js';
 import { reconcileHooks } from '../hooks.js';
-import { reconcileDshHooks, resolveDshHomePatchPath, resolveDshHookConfigPath } from '../dsh-hooks.js';
+import { currentDshPluginPath, reconcileDshHooks, resolveDshHomePatchPath } from '../dsh-hooks.js';
 import { injectPiHooks } from '../pi-hooks.js';
 import { channelReadiness } from '../instruction-targets.js';
 import { TeamaiConfigSchema } from '../types.js';
 import type { LocalConfig } from '../types.js';
-
-/** The hook-bridge plugin dsh resolves the teamai row against (#2262): the mount refuses a dangling row. */
-async function installFakeDshPlugin(dshHome = path.join(homeDir, '.dsh')) {
-  const pluginDir = path.join(dshHome, 'node_modules', '@deepseek-ai', 'dsh-hooks-claude-code');
-  await fse.outputJson(path.join(pluginDir, 'package.json'), { name: '@deepseek-ai/dsh-hooks-claude-code', main: 'index.js' });
-  await fse.outputFile(path.join(pluginDir, 'index.js'), 'module.exports = {};\n');
-}
-
 
 /**
  * #946: in a project, ZCode and DeepSeek Harness get the project's team rules
@@ -219,7 +211,7 @@ describe('doctor checks the hook or extension that adds the project rules (#946)
 
   const ZCODE = 'The teamai SessionStart hook is registered and enabled for zcode';
   const DELIVERS = 'The teamai SessionStart hook for zcode returns its reply to the session';
-  const DSH = 'Project rules reach dsh through its session-start hook';
+  const DSH = 'DeepSeek Harness native hooks are ready';
   const PI = 'pi adds the team instructions and rules to its prompt';
 
   it('zcode: measures the project rules reply in UTF-8 bytes against the configured stdout cap', async () => {
@@ -358,11 +350,57 @@ describe('doctor checks the hook or extension that adds the project rules (#946)
 
   it('dsh: passes once the hook config is written and mounted', async () => {
     await fse.ensureDir(path.join(homeDir, '.dsh'));
-    await installFakeDshPlugin();
-    await reconcileDshHooks([], {});
+    await reconcileDshHooks({});
 
     const passing = (await find(['dsh'], DSH))!;
     expect(await passing.check()).toBe(true);
+  });
+
+  it('dsh: checks native readiness in user scope when no rules are delivered', async () => {
+    await fse.remove(path.join(userRepo, 'rules'));
+    await fse.outputFile(
+      path.join(homeDir, '.teamai', 'config.yaml'),
+      `repo:\n  localPath: ${userRepo}\n  remote: https://example.invalid/x/personal.git\nusername: u\nenabledAgents: [dsh]\n`,
+    );
+    await fse.ensureDir(path.join(homeDir, '.dsh'));
+    vi.mocked(detectProjectConfig).mockResolvedValue(null);
+    const ctx = (await resolveDoctorContext())!;
+    let failing = (await buildChecks(ctx)).find((check) => check.name === DSH);
+
+    expect(failing).toBeDefined();
+    expect(await failing!.check()).toBe(false);
+    expect(failing!.fix).toContain(resolveDshHomePatchPath());
+    expect(failing!.fix).toContain('teamai hooks inject');
+
+    await reconcileDshHooks({});
+    const passing = (await buildChecks(ctx)).find((check) => check.name === DSH)!;
+    expect(await passing.check()).toBe(true);
+  });
+
+  it('dsh: checks native readiness in a project that has no rules or instructions', async () => {
+    await fse.remove(path.join(repoPath, 'rules'));
+    await fse.ensureDir(path.join(homeDir, '.dsh'));
+
+    const failing = (await find(['dsh'], DSH))!;
+    expect(await failing.check()).toBe(false);
+    expect(failing.fix).toContain(resolveDshHomePatchPath());
+    expect(failing.fix).toContain('teamai hooks inject');
+
+    await reconcileDshHooks({});
+    expect(await (await find(['dsh'], DSH))!.check()).toBe(true);
+  });
+
+  it('dsh: fails with the broken plugin path when the generated module is invalid', async () => {
+    await fse.ensureDir(path.join(homeDir, '.dsh'));
+    await reconcileDshHooks({});
+    const pluginFile = currentDshPluginPath();
+    await fse.writeFile(pluginFile, '// [teamai] broken plugin\nexport function apply( {\n');
+
+    const failing = (await find(['dsh'], DSH))!;
+    expect(await failing.check()).toBe(false);
+    expect(failing.fix).toContain(pluginFile);
+    expect(failing.fix).toContain('exporting apply');
+    expect(failing.fix).toContain('teamai hooks inject');
   });
 
   it('dsh: is checked where $DSH_HOME says dsh lives, as pull finds it', async () => {
@@ -375,18 +413,30 @@ describe('doctor checks the hook or extension that adds the project rules (#946)
     expect(failing.fix).toContain(path.join(dshHome, 'cordis.patch.yml'));
   });
 
-  it('dsh: names both files when both are missing', async () => {
+  it('dsh: names the home patch and how to mount it when missing', async () => {
     await fse.ensureDir(path.join(homeDir, '.dsh'));
 
     const failing = (await find(['dsh'], DSH))!;
     expect(failing.fix).toContain(resolveDshHomePatchPath());
-    expect(failing.fix).toContain(resolveDshHookConfigPath());
+    expect(failing.fix).toContain('teamai hooks inject');
+    expect(failing.fix).not.toContain('hooks.json');
+  });
+
+  it('dsh: fails when the mounted row disables session-start, instead of claiming project rules arrive', async () => {
+    await fse.ensureDir(path.join(homeDir, '.dsh'));
+    await reconcileDshHooks({ builtinOverride: { disabled: ['Hook dispatch session-start'] } });
+
+    const failing = (await find(['dsh'], DSH))!;
+
+    expect(await failing.check()).toBe(false);
+    expect(failing.fix).toContain('session-start is disabled');
+    expect(failing.fix).toContain('builtin.disabled');
+    expect(failing.fix).toContain('teamai hooks inject');
   });
 
   it('dsh: fails when teamai\'s row is gone from the patch dsh applies on boot, naming that file (#1219)', async () => {
     await fse.ensureDir(path.join(homeDir, '.dsh'));
-    await installFakeDshPlugin();
-    await reconcileDshHooks([], {});
+    await reconcileDshHooks({});
     await fse.writeFile(resolveDshHomePatchPath(), '- id: telemetry\n  disabled: true\n');
 
     const failing = (await find(['dsh'], DSH))!;
@@ -480,8 +530,7 @@ describe('a session-start channel is ready only once teamai\'s hook is where the
     zcode: () => reconcileHooks(path.join(homeDir, '.zcode', 'cli', 'config.json'), 'zcode'),
     dsh: async () => {
       await fse.ensureDir(path.join(homeDir, '.dsh'));
-      await installFakeDshPlugin();
-      await reconcileDshHooks([], {});
+      await reconcileDshHooks({});
     },
     muse: () => reconcileHooks(path.join(homeDir, '.config', 'muse', 'settings.json'), 'muse'),
   };

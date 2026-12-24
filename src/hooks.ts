@@ -3893,7 +3893,7 @@ async function isBridgedToolInstalled(tool: string, baseDir: string, installedBa
     case 'hermes-plugin': return pathExists(toolHome('hermes'));
     case 'openclaw-hook': return await openclawWorkspaceDir() !== null;
     case 'agy-hooks': return pathExists(toolHome('agy'));
-    case 'dsh-hooks': return false;
+    case 'dsh-hooks': return pathExists(toolHome('dsh'));
     default: {
       const unhandled: never = channel.adapter;
 
@@ -4243,8 +4243,7 @@ export async function reconcileHooksToAllTools(
 
   // A bridged tool keeps its user hooks in HOME, so a project install gates its team hooks there, as for ZCode.
   // Before the adapter: Kiro's and Hermes's hook entries are written from this file.
-  const reconcileBridged = async (tool: string): Promise<void> => {
-    if (!opts.removeAll && !await isBridgedToolInstalled(tool, baseDir, opts.installedBaseDir)) return;
+  const bridgedOptions = (tool: string): ReconcileHooksOptions => {
     const homeHooks = opts.scope === 'project';
 
     const options: ReconcileHooksOptions = {
@@ -4259,6 +4258,13 @@ export async function reconcileHooksToAllTools(
     if (homeHooks && opts.removeAll) options.teamOnly = true;
 
     if (opts.teamHookChildRoots) options.teamHookChildRoots = opts.teamHookChildRoots;
+
+    return options;
+  };
+
+  const reconcileBridged = async (tool: string): Promise<void> => {
+    if (!opts.removeAll && !await isBridgedToolInstalled(tool, baseDir, opts.installedBaseDir)) return;
+    const options = bridgedOptions(tool);
     await reconcileBridgedTeamHooks(tool, defs, options);
   };
 
@@ -4420,24 +4426,19 @@ export async function reconcileHooksToAllTools(
       continue;
     }
 
-    // DeepSeek Harness has no settings-file hook surface. Its official
-    // Claude-hook bridge is a Cordis plugin loaded through a user-supplied
-    // profile patch, so keep the generated config and patch in ~/.teamai.
     if (tool === 'dsh') {
       if (opts.settingsOnly) continue;
 
       try {
-        const { isDshInstalled, reconcileDshHooks, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
+        const { reconcileDshHooks, removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+        await reconcileDshHooks({
+          manifestPath: teamManifestPath,
+          removeAll: opts.removeAll,
+          builtinOverride: opts.builtinOverride,
+        });
 
-        if (opts.removeAll || await isDshInstalled()) {
-          if (await skipInstalled(resolveDshHookConfigPath(), 'dsh')) continue;
-          await reconcileDshHooks(defs, {
-            manifestPath: teamManifestPath,
-            removeAll: opts.removeAll,
-            builtinOverride: opts.builtinOverride,
-            heldTeamHookIds: opts.heldTeamHookIds,
-          });
-        }
+        if (opts.removeAll) await removeDshBridgedTeamHooks(bridgedOptions(tool));
+        else await reconcileBridged(tool);
       } catch (e) {
         log.warn(`Failed to reconcile DeepSeek Harness hooks: ${e instanceof Error ? e.message : String(e)}`);
         opts.unwritten?.push(tool);

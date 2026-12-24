@@ -495,6 +495,8 @@ hooks:
 
 agy 随后拒绝该命令：`tool call denied by pre-tool hook: rm -rf is blocked; run git clean -n first.`
 
+DeepSeek Harness 通过原生 Cordis 插件运行团队 hook。DSH 已安装时，`teamai pull` 会生成该插件并挂载到 `$DSH_HOME/cordis.patch.yml`；它运行的团队 hook 存在 `~/.teamai/team-hooks/dsh.json`。它只跑 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse` 和 `Stop`，接收 Claude Code 的 payload 并映射工具名（`pwsh` 和 `bash` 都是 `Bash`）；其他事件上的团队 hook，pull 会警告。和上面几个工具不同，`UserPromptSubmit` 能拦下这次输入，`PostToolUse` 能拦下结果或加上下文，`Stop` 拦下时会让 agent 再走一步。`SessionStart` 的上下文在第一步模型请求前注入。这些 hook 在 DSH 的 shell 沙箱之外运行。`teamai doctor` 会检查挂载的插件和它的 `session-start` hook。从旧 hook bridge 升级后第一次 pull 时，teamai 会移除那个 bridge 并挂载新插件。
+
 ### 默认 hook
 
 teamai 自带提示的阈值和文案也放在 hook 目录里。在团队仓库根目录放一个同名目录，就能修改它。目录里只放你要改的文件；其他文件仍用 teamai 的，并继续获得 teamai 的更新。比如只在较长的会话后提醒，并换成团队自己的话：

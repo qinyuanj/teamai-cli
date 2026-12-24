@@ -1081,7 +1081,9 @@ export async function buildChecks(ctx: DoctorContext, stage: CheckStage = 'docto
     ...(stage === 'doctor' ? await buildRulesDeliveryChecks(ctx) : []),
     ...(stage === 'doctor' ? await buildAgentsDeliveryChecks(ctx) : []),
     ...(stage === 'doctor' ? await buildInstructionDeliveryChecks(ctx) : []),
+    ...(stage === 'doctor' ? await (await import('./doctor-delivery.js')).buildDshReadinessChecks(ctx) : []),
     ...(stage === 'doctor' ? await (await import('./doctor-sandboxes.js')).buildSandboxProfileChecks(ctx, process.cwd()) : []),
+    ...(stage === 'doctor' ? await (await import('./dsh-health.js')).buildDshRuntimeHealthChecks() : []),
     ...await buildAgentModelChecks(ctx, stage),
     ...await buildMcpDeliveryChecks(ctx),
     ...await buildMcpReadFileChecks(ctx),
@@ -1344,7 +1346,6 @@ export async function doctor(options: DoctorOptions): Promise<boolean> {
   // (#707), a model alias an agent uses from a namespace not active here, and
   // how each alias agent's model resolved in each tool (#830).
   const { ruleChannelNotes } = await import('./resources/rules.js');
-  const { dshSandboxNote } = await import('./dsh-hooks.js');
   const { scorerNotes } = await import('./doctor-scorers.js');
   const { shadowedWorkflowSkills } = await import('./workflow/discovery/workflow-skills.js');
 
@@ -1364,7 +1365,6 @@ export async function doctor(options: DoctorOptions): Promise<boolean> {
     ...await mcpTransportNotes(ctx),
     ...await envLoaderNotes(ctx),
     ...await ruleChannelNotes(localConfig),
-    ...[await dshSandboxNote(localConfig)].filter((note): note is string => note !== null),
     ...codexTrust.notes,
     ...toolPathsDroppedKeyNotes(ctx),
     usageReportNote(ctx),

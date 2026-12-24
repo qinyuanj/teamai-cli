@@ -350,8 +350,9 @@ teamai hooks list      # per-tool status + the settings file it checked
 
 Under each team hook, `hooks list` prints `runs in:` and `not in:`. A tool in
 `not in:` has no hook on that event (Cursor has no `PreToolUse`; OpenCode, Oh My
-Pi, Pi, OpenClaw, Kiro and Hermes run only `SessionStart`, `UserPromptSubmit`,
-`PreToolUse`, `PostToolUse` and `Stop`), so the hook does not run there.
+Pi, Pi, OpenClaw, Kiro, Hermes and DeepSeek Harness run only `SessionStart`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`), so the hook does not
+run there.
 
 What you will typically see, and why (this is expected CLI behaviour, **not** a
 broken machine):
@@ -612,3 +613,15 @@ The generated status script and instructions plugin capture the installed Node e
 - Anything else: run `teamai hooks inject`.
 
 Then start a new Hermes session. `logs/agent.log` in the Hermes home lists each section and its size.
+
+## DeepSeek Harness hooks
+
+DeepSeek Harness loads teamai's hooks from a generated Cordis plugin that
+`teamai pull` mounts in `$DSH_HOME/cordis.patch.yml`; the team hooks it runs are
+in `~/.teamai/team-hooks/dsh.json`. `teamai doctor` checks the mounted plugin and
+its `session-start` hook, and scans recent session logs for hook failures from
+the old hook bridge. After moving or reinstalling teamai, run `teamai pull` or
+`teamai hooks inject`; if doctor still asks, restart or recompose DeepSeek
+Harness. A profile `cordis.patch.yml` that still has a
+`id: teamai-hooks-claude-code` override is harmless; doctor names it and says to
+delete the row. teamai never edits profile patches itself.

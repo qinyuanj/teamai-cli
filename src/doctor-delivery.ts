@@ -1147,15 +1147,6 @@ function sessionStartDispatchEntries(eventMap: HookEventMap | undefined): { comm
 }
 
 /**
- * The teamai `hook-dispatch session-start` commands under `SessionStart` in a
- * Claude-shaped map of hook events (ZCode's `hooks.events`, the dsh bridge's
- * `hooks`).
- */
-function sessionStartDispatches(eventMap: HookEventMap): string[] {
-  return sessionStartDispatchEntries(eventMap).map(({ command, args }) => [command, ...args].join(' '));
-}
-
-/**
  * Whether the registered ZCode entry hands back what it is given.
  *
  * ZCode talks to a `process` hook over stdio — one JSON line in, the reply on
@@ -1201,11 +1192,11 @@ function zcodeEntryCarriesItsReply(entry: { command: string; args: string[] }): 
 }
 
 /**
- * In a project, ZCode and DeepSeek Harness get the team rules only from
- * teamai's session-start hook (#946), so doctor checks the hook the tool
- * runs: ZCode reads only the user-level ~/.zcode/cli/config.json, and only
- * with `hooks.enabled`; DeepSeek Harness loads teamai's hook config only
- * through the row teamai keeps in `$DSH_HOME/cordis.patch.yml` (#1219).
+ * In a project, ZCode gets the team rules only from teamai's session-start
+ * hook (#946), so doctor checks the hook the tool runs: ZCode reads only the
+ * user-level ~/.zcode/cli/config.json, and only with `hooks.enabled`. DSH's
+ * native readiness is a general check in `buildDshReadinessChecks`, since it
+ * applies in both scopes and without any rule delivery rows (#1219).
  * Pi's extension is checked with the team instructions it also carries
  * (`buildInstructionDeliveryChecks`).
  *
@@ -1288,8 +1279,8 @@ async function buildProjectRulesHookChecks(ctx: DoctorContext): Promise<Check[]>
 
   const { isDshInstalled } = await import('./dsh-hooks.js');
 
-  // The healthy-path check below is gated on dsh being enabled, so an installed
-  // but unregistered dsh would otherwise be invisible to every surface (#2262).
+  // The native readiness check runs only for an enabled dsh, so an installed
+  // but unregistered one would otherwise be invisible to every surface (#2262).
   if (isAgentExcluded(localConfig, 'dsh') && await isDshInstalled()) {
     checks.push({
       name: 'DeepSeek Harness is registered with teamai',
@@ -1300,25 +1291,24 @@ async function buildProjectRulesHookChecks(ctx: DoctorContext): Promise<Check[]>
     });
   }
 
-  if (!isAgentExcluded(localConfig, 'dsh') && await isDshInstalled()) {
-    const { isDshHooksMounted, resolveDshHomePatchPath, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
-    const configPath = resolveDshHookConfigPath();
-    const homePatchPath = resolveDshHomePatchPath();
-    const mounted = await isDshHooksMounted(configPath);
-    const read = await readJsonObject(configPath);
-    const registered = read.kind === 'ok' && sessionStartDispatches(HookEventMapSchema.parse(read.value.hooks)).length > 0;
-    const broken = [...(mounted ? [] : [homePatchPath]), ...(registered ? [] : [configPath])];
-    checks.push({
-      name: 'Project rules reach dsh through its session-start hook',
-      source: 'local',
-      check: async () => broken.length === 0,
-      fix: `${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness `
-        + 'sessions in this project get none of the team rules. Run `teamai hooks inject` to rewrite '
-        + `${broken.length === 1 ? 'it' : 'them'}.`,
-    });
-  }
-
   return checks;
+}
+
+export async function buildDshReadinessChecks(ctx: DoctorContext): Promise<Check[]> {
+  const { localConfig } = ctx;
+
+  if (isAgentExcluded(localConfig, 'dsh')) return [];
+  const { isDshInstalled, inspectDshHookInstallation } = await import('./dsh-hooks.js');
+
+  if (!await isDshInstalled()) return [];
+  const status = await inspectDshHookInstallation();
+
+  return [{
+    name: 'DeepSeek Harness native hooks are ready',
+    source: 'local',
+    check: async () => status.ready,
+    fix: status.fix,
+  }];
 }
 
 /**

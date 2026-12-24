@@ -504,6 +504,8 @@ hooks:
 
 agy then refuses the command with `tool call denied by pre-tool hook: rm -rf is blocked; run git clean -n first.`
 
+DeepSeek Harness runs team hooks through a native Cordis plugin. `teamai pull` generates it and mounts it from `$DSH_HOME/cordis.patch.yml` when DSH is installed; the team hooks it runs live in `~/.teamai/team-hooks/dsh.json`. It runs only `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`, with Claude Code's payload and mapped tool names (`pwsh` and `bash` are `Bash`); pull warns about a team hook on any other event. Unlike the tools above, a `UserPromptSubmit` hook can block the prompt, a `PostToolUse` hook can block the result or add context, and a blocking `Stop` hook steers the agent one more step. Its `SessionStart` context is injected before the first model step. The hooks run outside DSH's shell sandbox. `teamai doctor` checks the mounted plugin and its `session-start` hook. On the first pull after upgrading from the old hook bridge, teamai removes that bridge and mounts the plugin.
+
 ### Default hooks
 
 teamai's own hints keep their thresholds and texts in hook folders. A folder of the same name at the root of the team repo changes one. Put in it only the files you change; every other file stays teamai's and keeps getting teamai's updates. To remind only after longer sessions, in the team's words:

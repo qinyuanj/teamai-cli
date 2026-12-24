@@ -815,6 +815,47 @@ describe('hooksList', () => {
             'SessionStart  →  teamai hook-dispatch session-start --tool <tool>',
         ]);
     });
+
+    it('lists the DSH builtins the mounted plugin dispatches, before and after a pull', async () => {
+        const tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-hooks-list-dsh-'));
+        mockHome(tmp);
+        vi.stubEnv('DSH_HOME', path.join(tmp, '.dsh'));
+        await fse.ensureDir(path.join(tmp, '.dsh'));
+        mockedParseTeamHooks.mockResolvedValue(hooksYaml([], { disabled: ['Hook dispatch stop'] }));
+        mockedAutoDetectInit.mockResolvedValue({
+            localConfig: { ...mockLocalConfig, enabledAgents: ['dsh'] },
+            teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' } } },
+        });
+        const { reconcileDshHooks } = await import('../dsh-hooks.js');
+        const manifestPath = path.join(tmp, 'managed-hooks.json');
+        await reconcileDshHooks({ manifestPath });
+        const listDsh = async (): Promise<string[]> => {
+            const out: string[] = [];
+            const consoleLog = vi.spyOn(console, 'log').mockImplementation((m?: unknown) => { out.push(String(m)); });
+            try {
+                await hooksList({});
+            } finally {
+                consoleLog.mockRestore();
+            }
+            const text = out.join('\n');
+            const builtin = text.slice(text.indexOf('Built-in hooks (A)'), text.indexOf('Team hooks (B)'));
+            return builtinBlock(builtin, 'dsh') ?? [];
+        };
+
+        try {
+            const mounted = await listDsh();
+            expect(mounted).toHaveLength(4);
+            expect(mounted.some((line) => line.startsWith('Stop  →'))).toBe(true);
+
+            await reconcileDshHooks({ manifestPath, builtinOverride: { disabled: ['Hook dispatch stop'] } });
+            const pulled = await listDsh();
+            expect(pulled).toHaveLength(3);
+            expect(pulled.join('\n')).not.toMatch(/^Stop  →/m);
+            expect(pulled.some((line) => line.startsWith('SessionStart  →'))).toBe(true);
+        } finally {
+            await fse.remove(tmp);
+        }
+    });
 });
 
 describe('hooksRemove', () => {
@@ -994,5 +1035,50 @@ describe('hooksRemove', () => {
     it('propagates error when not initialized', async () => {
         mockedAutoDetectInit.mockRejectedValue(new Error('teamai is not initialized'));
         await expect(hooksRemove({})).rejects.toThrow('not initialized');
+    });
+
+    it('removes only the tool named by --tool and cleans its DSH bridged file', async () => {
+        const tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-hooks-remove-dsh-tool-'));
+        mockHome(tmp);
+        const bridged = path.join(tmp, '.teamai', 'team-hooks', 'dsh.json');
+        const piHook = path.join(tmp, '.pi', 'agent', 'extensions', 'teamai-hooks.ts');
+        await fse.outputJson(bridged, { hooks: {} });
+        await fse.outputFile(piHook, '// [teamai] hooks extension');
+        mockedAutoDetectInit.mockResolvedValue({
+            localConfig: mockLocalConfig,
+            teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' }, pi: { skills: '.pi/skills' } } },
+        });
+
+        try {
+            await hooksRemove({ tool: 'dsh' });
+            expect(mockedReconcile).toHaveBeenCalledWith(
+                { dsh: { skills: '.dsh/skills' }, pi: { skills: '.pi/skills' } },
+                expect.any(String),
+                [],
+                expect.stringContaining('managed-hooks.json'),
+                expect.objectContaining({ removeAll: true, filterAgents: ['dsh'] }),
+            );
+            expect(await fse.pathExists(bridged)).toBe(false);
+            expect(await fse.pathExists(piHook)).toBe(true);
+            expect(log.success).toHaveBeenCalledWith('Hooks removed from dsh');
+        } finally {
+            await fse.remove(tmp);
+        }
+    });
+
+    it('rejects an unknown --tool name before removing anything', async () => {
+        mockedAutoDetectInit.mockResolvedValue({
+            localConfig: mockLocalConfig,
+            teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' } } },
+        });
+
+        try {
+            await hooksRemove({ tool: 'not-a-tool' });
+            expect(process.exitCode).toBe(2);
+            expect(log.error).toHaveBeenCalledWith(expect.stringContaining('Unknown tool "not-a-tool"'));
+            expect(mockedReconcile).not.toHaveBeenCalled();
+        } finally {
+            process.exitCode = undefined;
+        }
     });
 });

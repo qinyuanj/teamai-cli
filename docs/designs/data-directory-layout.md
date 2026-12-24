@@ -171,7 +171,7 @@ recorded project has hooks for, with the largest timeout, before the built-ins;
 at run time it resolves the project from the hook's `cwd` and runs that
 project's hooks from the index.
 A tool whose host reads no Claude hook file (OpenCode, Oh My Pi, Pi, OpenClaw,
-Kiro, Hermes) keeps its team hooks, and the local agent's agent hooks for it,
+Kiro, Hermes, DeepSeek Harness) keeps its team hooks, and the local agent's agent hooks for it,
 in `~/.teamai/team-hooks/<tool>.json`: a Claude-shaped file the same reconcile,
 records and project gates write as a settings file. The tool's plugin,
 extension or native hook entries run
