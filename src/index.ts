@@ -18,6 +18,7 @@ import { dryRunRefusal } from './dry-run-guard.js';
 import { parseIntOption } from './cli-int.js';
 import { registerPackagesCommand } from './pkg/register-command.js';
 import { shouldRegisterSessionFlowCommands } from './session-flow/register-gate.js';
+import { parseCliArgs } from './cli-argv.js';
 
 // Commands that migrate a legacy `<repo>/.teamai/` into the partition on first
 // run (issue #374 P1-3). Only write commands trigger it; read-only commands rely
@@ -1510,7 +1511,7 @@ program
   .option('--copilot-global <source>', 'Internal: identify a Copilot user built-in to prevent duplicate project execution')
   .option('--bg-only', 'Internal: run only fire-and-forget background handlers (used by the detached child)')
   .option('--stdin-file <path>', 'Internal: read the hook payload from this file instead of STDIN')
-  .option('--team-hooks', 'Run the team hooks of the project the hook\'s cwd belongs to (Codex when the project\'s .codex/hooks.json is not teamai\'s alone; CodeBuddy project gates; OpenCode, OMP, Pi, Kiro, Hermes and OpenClaw from their bridge)')
+  .option('--team-hooks', 'Run the team hooks of the project the hook\'s cwd belongs to (Codex when the project\'s .codex/hooks.json is not teamai\'s alone; CodeBuddy project gates; OpenCode, OMP, Pi, Kiro, Hermes, OpenClaw and DeepSeek Harness from their bridge)')
   .option('--team-hook-id <id>', 'Internal: CodeBuddy team hook id')
   .option('--team-hook-gate <encoded>', 'Internal: CodeBuddy project gate')
   .option('--team-hook-command <encoded>', 'Internal: CodeBuddy team hook command')
@@ -2768,5 +2769,5 @@ if (!process.env.TEAMAI_COMMAND_TABLE_ONLY) {
 
   // Every error a command action throws leaves as one line on stderr with exit
   // 1, never as an unhandled rejection with a Node stack trace (#1270).
-  await program.parseAsync().catch(reportCommandError);
+  await parseCliArgs(program, process.argv).catch(reportCommandError);
 }

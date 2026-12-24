@@ -157,16 +157,56 @@ export function apply(ctx, config) {
         return null;
       }
     };
+    const jsonValues = (text) => {
+      try {
+        return [JSON.parse(text)];
+      } catch {}
+      const values = [];
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          values.push(JSON.parse(trimmed));
+        } catch {
+          return undefined;
+        }
+      }
+      return values.length > 0 ? values : undefined;
+    };
     const parseReply = (run) => {
       if (!run) return undefined;
       const text = run.stdout.trim();
       if (!text) return undefined;
-      try {
-        const value = JSON.parse(text);
-        return objectOf(value) && !Array.isArray(value) ? value : undefined;
-      } catch {
-        return undefined;
+      const values = jsonValues(text);
+      if (!values) return undefined;
+      const objects = [];
+      for (const value of values) {
+        const obj = objectOf(value);
+        if (obj && !Array.isArray(value)) objects.push(obj);
       }
+      if (objects.length === 0) return undefined;
+      if (objects.length === 1) return objects[0];
+      let block;
+      const contexts = [];
+      const teamContexts = [];
+      for (const obj of objects) {
+        const reason = blockReasonOf(obj);
+        if (block === undefined && reason !== undefined) block = reason;
+        const context = contextOfReply(obj);
+        if (context !== undefined) contexts.push(context);
+        if (typeof obj.context === "string" && obj.context.trim().length > 0) teamContexts.push(obj.context);
+      }
+      const reply = {};
+      if (block !== undefined) reply.block = block;
+      if (teamContexts.length > 0) reply.context = teamContexts.join("\n");
+      if (contexts.length > 0) {
+        const firstSpecific = objectOf(objects[0].hookSpecificOutput);
+        reply.hookSpecificOutput = {
+          hookEventName: firstSpecific && typeof firstSpecific.hookEventName === "string" ? firstSpecific.hookEventName : "SessionStart",
+          additionalContext: contexts.join("\n"),
+        };
+      }
+      return reply;
     };
     const contextOfReply = (reply) => {
       const obj = objectOf(reply);
@@ -181,14 +221,23 @@ export function apply(ctx, config) {
       if (!run) return undefined;
       const text = run.stdout.trim();
       if (!text) return undefined;
-      try {
-        const value = JSON.parse(text);
-        const obj = objectOf(value);
-        if (obj && !Array.isArray(value)) return contextOfReply(obj);
-        return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-      } catch {
-        return text.startsWith("{") || text.startsWith("[") ? undefined : text;
+      const values = jsonValues(text);
+      if (values) {
+        const parts = [];
+        for (const value of values) {
+          if (typeof value === "string") {
+            if (value.trim().length > 0) parts.push(value);
+            continue;
+          }
+          const obj = objectOf(value);
+          if (obj && !Array.isArray(value)) {
+            const context = contextOfReply(obj);
+            if (context !== undefined) parts.push(context);
+          }
+        }
+        return parts.length > 0 ? parts.join("\n") : undefined;
       }
+      return text.startsWith("{") || text.startsWith("[") ? undefined : text;
     };
     const contextOfTeam = (reply) => {
       const obj = objectOf(reply);

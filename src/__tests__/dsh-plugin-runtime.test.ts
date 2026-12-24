@@ -105,6 +105,24 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
     expect(Object.isFrozen(message.source)).toBe(true);
   });
 
+  it('reads every JSON document in concatenated stdout, keeping context and blocking decisions from later documents', async () => {
+    const notice = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: '[teamai] This workspace is not enrolled' } });
+    const rules = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'Team rules: PROBE_RULE_CODEX_7F3A' } });
+    fixture.setControl({ events: { 'session-start': { stdout: `${notice}\n${rules}\n` } } });
+    const plugin = await loadPlugin();
+    const agent = makeAgent();
+    await handlerOf(plugin, 'agent/created')({ agent, source: 'startup' });
+    expect(agent.inject).toHaveBeenCalledTimes(1);
+    expect(agent.inject.mock.calls[0]?.[0]?.content).toEqual([{ type: 'text', text: '[teamai] This workspace is not enrolled\nTeam rules: PROBE_RULE_CODEX_7F3A' }]);
+
+    fixture.setControl({ events: { 'prompt-submit': { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Hint' } })}\n${JSON.stringify({ decision: 'block', reason: 'Denied by the later document' })}\n` } } });
+    const messages = [userMessage('m1', 'hello')];
+    const next = vi.fn(async () => ({ kind: 'enter', messages }));
+    await expect(handlerOf(plugin, 'agent/pre-step')({ agent: makeAgent(), messages, turn: 1, step: 1 }, next))
+      .resolves.toEqual({ kind: 'reject' });
+    expect(next).not.toHaveBeenCalled();
+  });
+
   it('short-circuits empty pre-step messages and disabled prompt-submit with zero spawns', async () => {
     const agent = makeAgent();
     const defaultPlugin = await loadPlugin();
