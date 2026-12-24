@@ -314,7 +314,7 @@ export async function channelReadiness(
 
       return {
         ready: status.ready,
-        fix: `${status.fix} ${rerun}`,
+        fix: status.fix,
       };
     }
 

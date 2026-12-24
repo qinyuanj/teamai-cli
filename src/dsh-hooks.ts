@@ -8,8 +8,8 @@
  */
 
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
 import YAML from 'yaml';
 import { z } from 'zod';
 import { reconcileHooks } from './hooks.js';
@@ -19,7 +19,7 @@ import {
   resolveCliEntry,
   type BuiltinHookOverride,
 } from './builtin-hooks.js';
-import { isAgentExcluded, type HookDef, type LocalConfig } from './types.js';
+import type { HookDef } from './types.js';
 import { hookAdapterDir } from './locate.js';
 import { toolHome } from './tool-home.js';
 import { pathExists, readFileSafe, remove, writeIfChanged } from './utils/fs.js';
@@ -41,8 +41,10 @@ export { DSH_PLUGIN_ID, DSH_PLUGIN_MARKER_LINE } from './dsh-plugin.js';
 export const DSH_PATCH_FILE = 'cordis.patch.yml';
 
 const LEGACY_HOOKS_FILE = 'hooks.json';
-const LEGACY_BRIDGE_ID = 'teamai-hooks-claude-code';
-const LEGACY_BRIDGE_PACKAGE = '@deepseek-ai/dsh-hooks-claude-code';
+export const DSH_LEGACY_BRIDGE_ID = 'teamai-hooks-claude-code';
+export const DSH_LEGACY_BRIDGE_PACKAGE = '@deepseek-ai/dsh-hooks-claude-code';
+const LEGACY_BRIDGE_ID = DSH_LEGACY_BRIDGE_ID;
+const LEGACY_BRIDGE_PACKAGE = DSH_LEGACY_BRIDGE_PACKAGE;
 const LEGACY_OVERLAY_MARKER = '# teamai mounts its hooks from $DSH_HOME/cordis.patch.yml.';
 const HASHED_PLUGIN_FILE = /^teamai-hooks\.[0-9a-f]{12}\.mjs$/;
 const DEFAULT_BUILTINS = ['session-start', 'stop', 'post-tool-use', 'prompt-submit'];
@@ -302,20 +304,29 @@ export interface DshHookInspection {
   timeouts: DshTimeouts;
 }
 
-let moduleCheckCounter = 0;
+const DSH_PLUGIN_PROBE_TIMEOUT_MS = 2_000;
 
-async function pluginModuleExportsApply(file: string): Promise<boolean> {
-  try {
-    const url = `${pathToFileURL(file).href}?teamai-check=${Date.now()}-${++moduleCheckCounter}`;
-    // SAFETY: the module contract validated here is a named `apply` export from TeamAI's generated plugin.
-    // oxlint-disable-next-line teamai/package-boundaries -- the generated plugin lives outside the repository by design
-    const module = await import(url) as { apply?: unknown };
+const DSH_PLUGIN_PROBE_OK = 'teamai-dsh-plugin-ok';
 
-    // oxlint-disable-next-line teamai/no-runtime-typeof -- the imported module export is the readiness contract being checked
-    return typeof module.apply === 'function';
-  } catch {
-    return false;
-  }
+const DSH_PLUGIN_PROBE = [
+  'import { pathToFileURL } from "node:url";',
+  'const file = process.env.TEAMAI_DSH_PLUGIN_FILE;',
+  'try {',
+  '  const mod = await import(pathToFileURL(file).href + "?teamai-health=" + Date.now());',
+  '  if (typeof mod.apply === "function") process.stdout.write("teamai-dsh-plugin-ok");',
+  '} catch {}',
+].join('\n');
+
+/** Offline ESM syntax and `apply` export check in a bounded child process. */
+function pluginModuleExportsApply(file: string): boolean {
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', DSH_PLUGIN_PROBE], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', TEAMAI_DSH_PLUGIN_FILE: file },
+    encoding: 'utf8',
+    timeout: DSH_PLUGIN_PROBE_TIMEOUT_MS,
+    windowsHide: true,
+  });
+
+  return result.status === 0 && String(result.stdout ?? '').includes(DSH_PLUGIN_PROBE_OK);
 }
 
 /** Shared readiness probe for the native DSH plugin, its home patch row and the CLI entry. */
@@ -343,7 +354,15 @@ export async function inspectDshHookInstallation(): Promise<DshHookInspection> {
     installationProblems.push(`${homePatchPath} has no teamai-hooks row`);
   } else {
     const doc = YAML.parseDocument(content, { logLevel: 'silent' });
-    const parsedRows = doc.errors.length > 0 ? null : DshPatchSchema.safeParse(doc.toJS());
+    let parsedRows = null;
+
+    if (doc.errors.length === 0) {
+      try {
+        parsedRows = DshPatchSchema.safeParse(doc.contents === null ? [] : doc.toJS());
+      } catch {
+        parsedRows = null;
+      }
+    }
 
     if (parsedRows === null || !parsedRows.success) {
       base.patchUnparseable = true;
@@ -379,9 +398,9 @@ export async function inspectDshHookInstallation(): Promise<DshHookInspection> {
             installationProblems.push(`${pluginPath} does not exist`);
           } else if (!isTeamaiDshPlugin(pluginSource)) {
             installationProblems.push(`${pluginPath} is not a teamai-generated plugin`);
-          } else if (!pluginPath.endsWith('.mjs')) {
-            installationProblems.push(`${pluginPath} is not a generated .mjs plugin`);
-          } else if (!await pluginModuleExportsApply(pluginPath)) {
+          } else if (!HASHED_PLUGIN_FILE.test(path.basename(pluginPath))) {
+            installationProblems.push(`${pluginPath} is not a generated teamai-hooks.<hash>.mjs plugin`);
+          } else if (!pluginModuleExportsApply(pluginPath)) {
             installationProblems.push(`${pluginPath} is not a valid generated plugin module exporting apply`);
           }
         }
@@ -404,7 +423,19 @@ export async function inspectDshHookInstallation(): Promise<DshHookInspection> {
   const problems = [...installationProblems, ...sessionProblems];
   const installed = installationProblems.length === 0;
   const ready = installed && sessionProblems.length === 0;
-  const fix = problems.length === 0 ? '' : `${problems.join('. ')}. Run \`teamai hooks inject\` to reconcile DeepSeek Harness hooks.`;
+  const actions: string[] = [];
+
+  if (base.legacyBridgeRow) {
+    actions.push('Run `teamai pull` to remove the retired Claude hook bridge row and load the native plugin, then restart or recompose DeepSeek Harness');
+  } else if (installationProblems.length > 0) {
+    actions.push('Run `teamai hooks inject` to reconcile DeepSeek Harness hooks');
+  }
+
+  if (sessionProblems.length > 0) {
+    actions.push('Re-enable `Hook dispatch session-start` (remove it from `builtin.disabled` in hooks/hooks.yaml if the team disabled it), then run `teamai hooks inject`');
+  }
+
+  const fix = problems.length === 0 ? '' : `${problems.join('. ')}. ${actions.join('. ')}.`;
 
   return {
     ...base,
@@ -478,20 +509,4 @@ export async function findDshHookLeftover(): Promise<DshHookLeftover | null> {
 /** The expected current plugin file path without writing anything. */
 export function currentDshPluginPath(): string {
   return path.join(resolveDshPluginDir(), dshPluginFileName(buildDshPluginSource()));
-}
-
-/**
- * dsh runs hook commands in its sandbox, `DSH_PERMISSION_MODE` (default
- * `workspace-write`) rooted where dsh starts, so the hooks that write
- * teamai's state cannot unless that is $HOME (#1219). Null when dsh is not
- * installed or excluded, or the sandbox is off.
- */
-export async function dshSandboxNote(localConfig: Pick<LocalConfig, 'disabledAgents' | 'enabledAgents'>): Promise<string | null> {
-  if (isAgentExcluded(localConfig, 'dsh') || !(await isDshInstalled())) return null;
-
-  if (process.env.DSH_PERMISSION_MODE === 'danger-full-access') return null;
-
-  return 'DeepSeek Harness runs teamai\'s hooks in its sandbox, which lets them write only under the directory dsh '
-    + 'starts in. Unless that is your home directory, or DSH_PERMISSION_MODE=danger-full-access is set, the '
-    + 'session-start sync and usage tracking cannot write teamai\'s state: run `teamai pull` yourself.';
 }

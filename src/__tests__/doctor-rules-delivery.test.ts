@@ -974,6 +974,8 @@ describe('doctor — rules delivered on disk', () => {
 
     expect(forDoctor.filter((n) => !forPull.includes(n)).sort()).toEqual([
       'Agents delivered to claude',
+      'DeepSeek Harness profile patches have no leftover teamai-hooks-claude-code rows',
+      'DeepSeek Harness session logs show no recent Claude hook bridge AclSandbox or workspace-write failures',
       'No team instruction blocks are left in files no tool loads them from',
       'Rules delivered to claude',
       'Rules delivered to cursor',

@@ -375,6 +375,18 @@ describe('doctor checks the hook or extension that adds the project rules (#946)
     expect(failing.fix).not.toContain('hooks.json');
   });
 
+  it('dsh: fails when the mounted row disables session-start, instead of claiming project rules arrive', async () => {
+    await fse.ensureDir(path.join(homeDir, '.dsh'));
+    await reconcileDshHooks([], { builtinOverride: { disabled: ['Hook dispatch session-start'] } });
+
+    const failing = (await find(['dsh'], DSH))!;
+
+    expect(await failing.check()).toBe(false);
+    expect(failing.fix).toContain('session-start is disabled');
+    expect(failing.fix).toContain('builtin.disabled');
+    expect(failing.fix).toContain('teamai hooks inject');
+  });
+
   it('dsh: fails when teamai\'s row is gone from the patch dsh applies on boot, naming that file (#1219)', async () => {
     await fse.ensureDir(path.join(homeDir, '.dsh'));
     await reconcileDshHooks([], {});

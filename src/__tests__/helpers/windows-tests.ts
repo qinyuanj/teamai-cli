@@ -21,6 +21,7 @@ export const WINDOWS_TESTS = [
   'src/__tests__/default-folders.test.ts',
   'src/__tests__/delivered-folders.test.ts',
   'src/__tests__/dsh-bridged-hooks.test.ts',
+  'src/__tests__/dsh-health.test.ts',
   'src/__tests__/dsh-hooks.test.ts',
   'src/__tests__/dsh-plugin-runtime.test.ts',
   'src/__tests__/dsh-plugin.test.ts',
