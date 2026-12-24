@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { syncDshPluginArtifact } from '../../dsh-plugin.js';
 
-export type DshHandler = (...args: any[]) => any;
+export type DshHandler = (...args: unknown[]) => unknown;
 
 export interface DshPluginModule {
   apply(ctx: DshPluginContext, config: Record<string, unknown>): void;

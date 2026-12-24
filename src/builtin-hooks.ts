@@ -406,7 +406,7 @@ interface BuiltinHookSpec {
   dispatchEvent: string;
   /** matcher ("*" = wildcard, no --matcher arg, omitted in Cursor output). */
   matcher: string;
-  /** Per-hook timeout in seconds (rendered for Cursor and WorkBuddy). */
+  /** Per-hook timeout in seconds, carried by every adapter that reads a timeout (Cursor, WorkBuddy, DSH). */
   timeoutSec: number;
 }
 
@@ -698,6 +698,23 @@ const ADAPTER_BUILTIN_HOOKS: Record<HookAdapterId, AdapterBuiltinHooks | null> =
     ],
   },
 };
+
+export interface AdapterBuiltinHookSpec {
+  key: string;
+  dispatchEvent: string;
+  timeoutSec: number;
+}
+
+/** The built-in hook specs `adapter` installs, in canonical order. */
+export function adapterBuiltinHookSpecs(adapter: HookAdapterId): AdapterBuiltinHookSpec[] {
+  const slice = ADAPTER_BUILTIN_HOOKS[adapter];
+
+  return BUILTIN_HOOK_SPECS.flatMap((spec) => (slice?.keys.includes(spec.key) ? [{
+    key: spec.key,
+    dispatchEvent: spec.dispatchEvent,
+    timeoutSec: spec.timeoutSec,
+  }] : []));
+}
 
 /**
  * Built-in hook definitions a tool actually receives, for reporting

@@ -816,7 +816,7 @@ describe('hooksList', () => {
         ]);
     });
 
-    it('lists DSH native hooks from the shared readiness probe and applies builtin overrides', async () => {
+    it('lists the DSH builtins the mounted plugin dispatches, before and after a pull', async () => {
         const tmp = await fse.mkdtemp(path.join(os.tmpdir(), 'teamai-hooks-list-dsh-'));
         mockHome(tmp);
         vi.stubEnv('DSH_HOME', path.join(tmp, '.dsh'));
@@ -827,24 +827,34 @@ describe('hooksList', () => {
             teamConfig: { toolPaths: { dsh: { skills: '.dsh/skills' } } },
         });
         const { reconcileDshHooks } = await import('../dsh-hooks.js');
-        await reconcileDshHooks([], { manifestPath: path.join(tmp, 'managed-hooks.json') });
-        const out: string[] = [];
-        const consoleLog = vi.spyOn(console, 'log').mockImplementation((m?: unknown) => { out.push(String(m)); });
+        const manifestPath = path.join(tmp, 'managed-hooks.json');
+        await reconcileDshHooks({ manifestPath });
+        const listDsh = async (): Promise<string[]> => {
+            const out: string[] = [];
+            const consoleLog = vi.spyOn(console, 'log').mockImplementation((m?: unknown) => { out.push(String(m)); });
+            try {
+                await hooksList({});
+            } finally {
+                consoleLog.mockRestore();
+            }
+            const text = out.join('\n');
+            const builtin = text.slice(text.indexOf('Built-in hooks (A)'), text.indexOf('Team hooks (B)'));
+            return builtinBlock(builtin, 'dsh') ?? [];
+        };
 
         try {
-            await hooksList({});
+            const mounted = await listDsh();
+            expect(mounted).toHaveLength(4);
+            expect(mounted.some((line) => line.startsWith('Stop  →'))).toBe(true);
+
+            await reconcileDshHooks({ manifestPath, builtinOverride: { disabled: ['Hook dispatch stop'] } });
+            const pulled = await listDsh();
+            expect(pulled).toHaveLength(3);
+            expect(pulled.join('\n')).not.toMatch(/^Stop  →/m);
+            expect(pulled.some((line) => line.startsWith('SessionStart  →'))).toBe(true);
         } finally {
-            consoleLog.mockRestore();
             await fse.remove(tmp);
         }
-
-        const text = out.join('\n');
-        expect(text).toMatch(/^dsh\s+installed\s+/m);
-        const builtin = text.slice(text.indexOf('Built-in hooks (A)'), text.indexOf('Team hooks (B)'));
-        const dsh = builtinBlock(builtin, 'dsh') ?? [];
-        expect(dsh).toHaveLength(3);
-        expect(dsh.join('\n')).not.toMatch(/^Stop  →/m);
-        expect(dsh.some((line) => line.startsWith('SessionStart  →'))).toBe(true);
     });
 });
 

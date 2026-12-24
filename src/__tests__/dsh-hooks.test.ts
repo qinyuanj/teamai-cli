@@ -12,7 +12,7 @@ import { inspectDshHookInstallation, reconcileDshHooks, resolveDshHomePatchPath,
 import { reconcileHooksToAllTools } from '../hooks.js';
 import { resolveCliEntry } from '../builtin-hooks.js';
 import { hookAdapterDir } from '../locate.js';
-import { DSH_PLUGIN_DEFAULT_TIMEOUTS, DSH_PLUGIN_MARKER_LINE, buildDshPluginSource, dshPluginFileName } from '../dsh-plugin.js';
+import { DSH_PLUGIN_DEFAULT_TIMEOUTS, buildDshPluginSource, dshPluginFileName } from '../dsh-plugin.js';
 import { bridgedTeamHookFile } from '../bridged-team-hooks.js';
 import { log } from '@teamai/shared/log';
 import type { HookDef } from '../types.js';
@@ -68,12 +68,7 @@ describe('DeepSeek Harness native hooks', () => {
     expect(path.basename(pluginFile)).toMatch(/^teamai-hooks\.[0-9a-f]{12}\.mjs$/);
     expect(await fse.pathExists(pluginFile)).toBe(true);
     const source = await fse.readFile(pluginFile, 'utf8');
-    expect(source.startsWith(DSH_PLUGIN_MARKER_LINE)).toBe(true);
-    expect(source).toContain('export function apply');
-    expect(source).not.toContain('@deepseek-ai');
-    for (const match of source.matchAll(/^import\s+[^;]*?from\s+["']([^"']+)["'];?$/gm)) {
-      expect(match[1].startsWith('node:')).toBe(true);
-    }
+    expect(source).toBe(buildDshPluginSource());
     expect(row.config).toEqual({
       entry: resolveCliEntry(),
       builtins: ['session-start', 'stop', 'post-tool-use', 'prompt-submit'],
@@ -91,7 +86,7 @@ describe('DeepSeek Harness native hooks', () => {
 
   it('never creates a missing DSH home or patch file', async () => {
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
-    await reconcileDshHooks([], { manifestPath: manifest() });
+    await reconcileDshHooks({ manifestPath: manifest() });
 
     expect(await fse.pathExists(dshHome)).toBe(false);
     expect(await fse.pathExists(resolveDshHomePatchPath())).toBe(false);
@@ -148,26 +143,6 @@ describe('DeepSeek Harness native hooks', () => {
     });
   });
 
-  it('rotates the plugin hash, removes the superseded teamai file, and keeps foreign files', async () => {
-    await fse.ensureDir(dshHome);
-    const firstSource = buildDshPluginSource({ teamHooksFile: path.join(tmp, 'one-team-hooks.json') });
-    const secondSource = buildDshPluginSource({ teamHooksFile: path.join(tmp, 'two-team-hooks.json') });
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { dshPluginSource: firstSource });
-    const first = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
-    const firstFile = first.name as string;
-    const foreign = path.join(pluginDir(), 'teamai-hooks.aaaaaaaaaaaa.mjs');
-    const foreignSource = '// member-authored plugin\nexport function apply() {}\n';
-    await fse.outputFile(foreign, foreignSource);
-
-    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { dshPluginSource: secondSource });
-
-    const second = (await teamaiEntries()).find((entry) => entry.id === 'teamai-hooks')!;
-    expect(second.name).not.toBe(firstFile);
-    expect(await fse.pathExists(firstFile)).toBe(false);
-    expect(await fse.pathExists(second.name as string)).toBe(true);
-    expect(await fse.readFile(foreign, 'utf8')).toBe(foreignSource);
-  });
-
   it('migrates the legacy bridge config and overlay without losing team-hook records', async () => {
     await fse.ensureDir(dshHome);
     const legacyHooks = path.join(pluginDir(), 'hooks.json');
@@ -193,7 +168,7 @@ describe('DeepSeek Harness native hooks', () => {
       '',
     ].join('\n'));
 
-    await reconcileDshHooks([], { manifestPath: manifest() });
+    await reconcileDshHooks({ manifestPath: manifest() });
 
     expect(await fse.pathExists(legacyHooks)).toBe(false);
     expect(await fse.pathExists(legacyOverlay)).toBe(false);
@@ -224,7 +199,7 @@ describe('DeepSeek Harness native hooks', () => {
 
   it('preserves member rows, comments, and !!js expressions across repeated reconciles', async () => {
     await fse.ensureDir(dshHome);
-    const member = [
+    const before = [
       '# my tweaks',
       '- id: telemetry',
       '  disabled: true',
@@ -240,17 +215,144 @@ describe('DeepSeek Harness native hooks', () => {
       '      config: {}',
       '',
     ].join('\n');
-    await fse.writeFile(homePatchFile(), member);
+    const memberBytes = [
+      '# my tweaks',
+      '- id: telemetry',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '      config:',
+      '        keep: true',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), before);
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
     const first = await fse.readFile(homePatchFile(), 'utf8');
-    expect(first).toContain('# my tweaks');
-    expect(first).toContain('!!js/function');
-    expect(first).toContain('member-plugin');
+    expect(first.startsWith(memberBytes)).toBe(true);
+    expect(first.indexOf('!!js/function')).toBe(memberBytes.indexOf('!!js/function'));
     expect((await teamaiEntries()).filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest());
     expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(first);
+  });
+
+  it('keeps member bytes and the comment beside a removed TeamAI item, and removes the row exactly', async () => {
+    await fse.ensureDir(dshHome);
+    const member = [
+      '# header',
+      '- id: telemetry   # keep spaces',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '# note before the teamai row',
+      '- insert:',
+      '    # team note before our row',
+      '    - id: teamai-hooks',
+      '      name: /old/plugin.mjs',
+      '      config: {}',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '',
+    ].join('\n');
+    const withoutTeamaiRow = [
+      '# header',
+      '- id: telemetry   # keep spaces',
+      '  disabled: true',
+      '  handler: !!js/function |',
+      '    function () { return true; }',
+      '# note before the teamai row',
+      '    # team note before our row',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), member);
+
+    await reconcileDshHooks({ manifestPath: manifest(), removeAll: true });
+
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(withoutTeamaiRow);
+  });
+
+  it('preserves member trailing newlines and comment bytes across a mount and removal round trip', async () => {
+    await fse.ensureDir(dshHome);
+    const member = [
+      '# top',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '# tail',
+      '',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), member);
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest());
+    const mounted = await fse.readFile(homePatchFile(), 'utf8');
+    expect(mounted.startsWith(member)).toBe(true);
+
+    await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(member);
+  });
+
+  it('removes several legacy and current TeamAI insert entries, no-insert rows staying intact', async () => {
+    await fse.ensureDir(dshHome);
+    const patch = [
+      '# header',
+      '- id: member-override',
+      '  disabled: true',
+      '- insert:',
+      '    - id: teamai-hooks-claude-code',
+      '      name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '- insert:',
+      '    - id: member-plugin',
+      '      name: member-package',
+      '    - id: teamai-hooks',
+      '      name: /old/plugin.mjs',
+      '      config: {}',
+      '- insert:',
+      '    - id: teamai-hooks-claude-code',
+      '      name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '- insert:',
+      '    - name: "@deepseek-ai/dsh-hooks-claude-code"',
+      '',
+    ].join('\n');
+    await fse.writeFile(homePatchFile(), patch);
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+
+    const entries = await teamaiEntries();
+    expect(entries.filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
+    expect(entries.some((entry) => entry.id === 'teamai-hooks-claude-code' || entry.name === '@deepseek-ai/dsh-hooks-claude-code')).toBe(false);
+    expect(entries).toContainEqual({ id: 'member-plugin', name: 'member-package' });
+    const rows = YAML.parse(await fse.readFile(homePatchFile(), 'utf8')) as unknown[];
+    expect(rows).toContainEqual({ id: 'member-override', disabled: true });
+    const first = await fse.readFile(homePatchFile(), 'utf8');
+    expect(first).toContain('# header');
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(first);
+  });
+
+  it('keeps a flow-style member patch valid while replacing its TeamAI row', async () => {
+    await fse.ensureDir(dshHome);
+    const member = '[{"id":"member"},{"insert":[{"id":"teamai-hooks","name":"/old/plugin.mjs","config":{}}]}]\n';
+    await fse.writeFile(homePatchFile(), member);
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+
+    const after = await fse.readFile(homePatchFile(), 'utf8');
+    expect(after.startsWith('[{"id":"member"},')).toBe(true);
+    expect((await teamaiEntries()).filter((entry) => entry.id === 'teamai-hooks')).toHaveLength(1);
+    expect(YAML.parse(after) as unknown[]).toContainEqual({ id: 'member' });
+
+    await reconcileDshHooks({ manifestPath: manifest() });
+    expect(await fse.readFile(homePatchFile(), 'utf8')).toBe(after);
   });
 
   it('leaves an unparseable home patch alone and warns in English', async () => {
@@ -286,7 +388,7 @@ describe('DeepSeek Harness native hooks', () => {
     await fse.writeFile(homePatchFile(), 'id: [unclosed\n');
     vi.mocked(log.warn).mockClear();
 
-    await reconcileDshHooks([], { manifestPath: manifest(), removeAll: true });
+    await reconcileDshHooks({ manifestPath: manifest(), removeAll: true });
 
     expect(await fse.readFile(homePatchFile(), 'utf8')).toBe('id: [unclosed\n');
     expect(vi.mocked(log.warn)).toHaveBeenCalledWith(expect.stringContaining('could not remove teamai\'s DeepSeek Harness hooks'));
@@ -334,7 +436,7 @@ describe('DeepSeek Harness native hooks', () => {
       '      config: {}',
       '',
     ].join('\n'));
-    await reconcileDshHooks([], { manifestPath: manifest() });
+    await reconcileDshHooks({ manifestPath: manifest() });
     expect(await fse.pathExists(bridgedTeamHookFile('dsh'))).toBe(true);
 
     await reconcileHooksToAllTools(toolPaths, home, [], manifest(), { removeAll: true });

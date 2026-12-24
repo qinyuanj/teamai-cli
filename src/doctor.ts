@@ -1081,6 +1081,7 @@ export async function buildChecks(ctx: DoctorContext, stage: CheckStage = 'docto
     ...(stage === 'doctor' ? await buildRulesDeliveryChecks(ctx) : []),
     ...(stage === 'doctor' ? await buildAgentsDeliveryChecks(ctx) : []),
     ...(stage === 'doctor' ? await buildInstructionDeliveryChecks(ctx) : []),
+    ...(stage === 'doctor' ? await (await import('./doctor-delivery.js')).buildDshReadinessChecks(ctx) : []),
     ...(stage === 'doctor' ? await (await import('./doctor-sandboxes.js')).buildSandboxProfileChecks(ctx, process.cwd()) : []),
     ...(stage === 'doctor' ? await (await import('./dsh-health.js')).buildDshRuntimeHealthChecks() : []),
     ...await buildAgentModelChecks(ctx, stage),

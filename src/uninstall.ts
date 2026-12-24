@@ -585,8 +585,8 @@ async function discoverToolResources(
     const { findDshHookLeftover } = await import('./dsh-hooks.js');
     const found = await findDshHookLeftover();
 
-    if (found !== null && globalAdapters) res.dshHookFile = found.path;
-    else if (found !== null) res.keptGlobal.push(found.path);
+    if (found !== null && globalAdapters) res.dshHookFile = found;
+    else if (found !== null) res.keptGlobal.push(found);
   } else if (tool === 'opencode') {
     // OpenCode has no settings file; its teamai hooks are plugin .ts files in the
     // user plugin dirs (`hookDirs`) or in <projectRoot>/.opencode/plugin, where an
@@ -3103,13 +3103,14 @@ async function executeRemoval(
 
   // (a2d) Remove DSH's generated plugin, home patch row and legacy leftovers
   // through the same adapter used by `teamai hooks remove`.
+  let dshBridgedRemoved = false;
+
   if (plan.dshHookFile !== null) {
     try {
-      const { reconcileDshHooks } = await import('./dsh-hooks.js');
-      await reconcileDshHooks([], { manifestPath: plan.hookManifestPath, removeAll: true });
-      const bridged = bridgedTeamHookFile('dsh');
-      await reconcileHooks(bridged, 'dsh', [], { manifestPath: plan.hookManifestPath, removeAll: true });
-      await remove(bridged);
+      const { reconcileDshHooks, removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+      await reconcileDshHooks({ manifestPath: plan.hookManifestPath, removeAll: true });
+      await removeDshBridgedTeamHooks({ manifestPath: plan.hookManifestPath });
+      dshBridgedRemoved = true;
     } catch (e) {
       log.warn(`Failed to remove DeepSeek Harness hooks: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -3119,10 +3120,14 @@ async function executeRemoval(
   for (const file of plan.bridgedTeamHookFiles) {
     try {
       if (file === bridgedTeamHookFile('dsh')) {
-        await reconcileHooks(file, 'dsh', [], { manifestPath: plan.hookManifestPath, removeAll: true });
+        if (!dshBridgedRemoved) {
+          const { removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+          await removeDshBridgedTeamHooks({ manifestPath: plan.hookManifestPath });
+        }
+      } else {
+        await remove(file);
       }
 
-      await remove(file);
       log.success(`Removed the team hooks teamai runs from ${file}`);
     } catch (e) {
       log.warn(`Failed to remove ${file}: ${e instanceof Error ? e.message : String(e)}`);

@@ -19,7 +19,7 @@ import {
     scopedToolPaths,
 } from './types.js';
 import { getUserHome } from '@teamai/shared/home';
-import { pathExists, remove } from './utils/fs.js';
+import { pathExists } from './utils/fs.js';
 import { hasPiHooks, removePiHooks, PI_HOOK_FILE } from './pi-hooks.js';
 import { hasKiroHooks, kiroHookFile, removeKiroHooks } from './kiro-hooks.js';
 import { bridgedTeamHookFile } from './bridged-team-hooks.js';
@@ -268,15 +268,22 @@ export async function hooksList(_options: GlobalOptions): Promise<void> {
         }
 
         if (tool === 'dsh') {
-            const { currentDshPluginPath, inspectDshHookInstallation } = await import('./dsh-hooks.js');
+            const { currentDshPluginPath, dshDispatchEventOf, inspectDshHookInstallation } = await import('./dsh-hooks.js');
             const status = await inspectDshHookInstallation();
+
+            const mountedDefs = installedBuiltinHookDefs(tool, false).flatMap((def) => {
+                const event = dshDispatchEventOf(def.event);
+
+                if (event === undefined || !status.builtins.includes(event)) return [];
+
+                return [{ ...def, timeout: status.timeouts[event] ?? def.timeout }];
+            });
 
             rows.push({
                 tool,
                 status: status.installed ? 'installed' : 'missing',
                 settingsPath: formatDisplayPath(status.pluginPath ?? currentDshPluginPath()),
-                // DSH is the adapter that honors builtin overrides itself.
-                builtinDefs: applyBuiltinOverride(installedBuiltinHookDefs(tool, false), builtinOverride),
+                builtinDefs: mountedDefs,
             });
             continue;
         }
@@ -542,7 +549,10 @@ export async function hooksRemove(options: GlobalOptions & { tool?: string } = {
         await reconcileAgyHooks({ removeAll: true });
     }
 
-    if (includes('dsh') && await pathExists(bridgedTeamHookFile('dsh'))) await remove(bridgedTeamHookFile('dsh'));
+    if (includes('dsh') && await pathExists(bridgedTeamHookFile('dsh'))) {
+        const { removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+        await removeDshBridgedTeamHooks({ manifestPath });
+    }
 
     const left = new Set([...keepRecordsFor, ...unwritten]);
 

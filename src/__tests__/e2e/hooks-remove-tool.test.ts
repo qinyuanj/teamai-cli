@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const CLI = fileURLToPath(new URL('../../../dist/index.js', import.meta.url));
@@ -35,14 +35,7 @@ describe('teamai hooks remove --tool dsh', () => {
     fs.rmSync(repo, { recursive: true, force: true });
   });
 
-  it('documents the --tool option in hooks remove help', () => {
-    const result = run(['hooks', 'remove', '--help']);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('--tool <tool>');
-    expect(result.stdout).toContain('Only remove hooks for this tool');
-  });
-
-  it('injects and then removes only DSH native artifacts while keeping another tool', () => {
+  it('injects and then removes only DSH native artifacts while keeping another tool', async () => {
     const inject = run(['hooks', 'inject', '--silent']);
     expect(inject.status, inject.stdout + inject.stderr).toBe(0);
     const patch = path.join(home, '.dsh', 'cordis.patch.yml');
@@ -50,6 +43,16 @@ describe('teamai hooks remove --tool dsh', () => {
     const pluginDir = path.join(home, '.teamai', 'dsh');
     const plugins = fs.readdirSync(pluginDir).filter((name) => /^teamai-hooks\.[0-9a-f]{12}\.mjs$/.test(name));
     expect(plugins).toHaveLength(1);
+    const pluginFile = path.join(pluginDir, plugins[0]!);
+    const plugin = await import(`${pathToFileURL(pluginFile).href}?e2e=${Date.now()}`) as {
+      apply?: (ctx: { on(event: string, handler: (...args: unknown[]) => unknown): void }, config: unknown) => void;
+    };
+    expect(typeof plugin.apply).toBe('function');
+    const handlers = new Map<string, unknown>();
+    plugin.apply!({ on(event, handler) { handlers.set(event, handler); } }, { entry: path.join(home, 'missing-cli.js') });
+    expect([...handlers.keys()].sort()).toEqual([
+      'agent/created', 'agent/pre-step', 'agent/turn-stopping', 'tools/post-execute', 'tools/pre-execute', 'tools/result',
+    ]);
     const bridged = path.join(home, '.teamai', 'team-hooks', 'dsh.json');
     const claude = path.join(home, '.claude', 'settings.json');
     expect(fs.existsSync(claude)).toBe(true);

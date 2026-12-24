@@ -1861,7 +1861,7 @@ console.error('Could not remove podman image teamai-warm:fedcba9876543210: podma
       case 'dsh-hooks': {
         const { reconcileDshHooks, resolveDshHomePatchPath, inspectDshHookInstallation } = await import('../dsh-hooks.js');
         await fse.ensureDir(path.join(homeDir, '.dsh'));
-        await reconcileDshHooks([], { manifestPath: path.join(homeDir, '.teamai', 'managed-hooks.json') });
+        await reconcileDshHooks({ manifestPath: path.join(homeDir, '.teamai', 'managed-hooks.json') });
         return { kept: resolveDshHomePatchPath(), holdsTeamai: async () => (await inspectDshHookInstallation()).installed };
       }
       case 'kiro-hooks': {

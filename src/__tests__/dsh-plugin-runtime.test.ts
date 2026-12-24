@@ -20,6 +20,13 @@ interface PluginConfig {
   timeouts?: Record<string, number>;
 }
 
+interface TestMessage {
+  id?: string;
+  role?: string;
+  content?: Array<{ type?: string; text?: string }>;
+  source?: { kind?: string };
+}
+
 describe('generated DSH Cordis plugin apply(ctx, config)', () => {
   let tmp: string;
   let fixture: DshFixture;
@@ -159,7 +166,7 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
     const assistant = { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'ignored' }] };
     const next = vi.fn(async () => ({ kind: 'enter', messages: [first], modelSelection: { id: 'model' }, extra: 7 }));
     const result = await handlerOf(plugin, 'agent/pre-step')({ agent, messages: [first, assistant, second], turn: 1, step: 2 }, next) as {
-      kind: string; messages: Array<Record<string, any>>; modelSelection: { id: string }; extra: number;
+      kind: string; messages: TestMessage[]; modelSelection: { id: string }; extra: number;
     };
 
     const calls = fixture.calls();
@@ -300,7 +307,38 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
     expect(allowNext).toHaveBeenCalledTimes(1);
   });
 
-  it('delegates pre-execute to next on team timeout, non-zero exit, malformed JSON and spawn errors', async () => {
+  it.each([
+    ['obj.block string', { block: 'block string' }, 'block string'],
+    ['obj.block true', { block: true }, 'Blocked by teamai hook'],
+    ['decision block', { decision: 'block', reason: 'decision block' }, 'decision block'],
+    ['decision deny', { decision: 'deny', reason: 'decision deny' }, 'decision deny'],
+    ['permissionDecision deny', { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'permission deny' } }, 'permission deny'],
+    ['permissionDecision deny without reason', { hookSpecificOutput: { permissionDecision: 'deny' } }, 'Blocked by teamai hook'],
+  ])('accepts the shared block shape: %s', async (_label, shape, expected) => {
+    writeTeamHooks(teamHooksFile, { PreToolUse: teamEntry() });
+    fixture.setControl({ events: { 'PreToolUse:team': { stdout: JSON.stringify(shape) } } });
+    const plugin = await loadPlugin();
+    const exec = { name: 'pwsh', arguments: {}, agent: makeAgent(), host: { cwd: fixture.dir } };
+
+    await expect(handlerOf(plugin, 'tools/pre-execute')(exec, async () => ({ kind: 'allow' })))
+      .resolves.toEqual({ kind: 'deny', reason: expected });
+  });
+
+  it.each([
+    ['hookSpecificOutput.additionalContext', { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'specific context' } }, 'specific context'],
+    ['top-level additionalContext', { additionalContext: 'outer context' }, 'outer context'],
+  ])('accepts the shared built-in context shape: %s', async (_label, shape, expected) => {
+    fixture.setControl({ events: { 'session-start': { stdout: JSON.stringify(shape) } } });
+    const plugin = await loadPlugin();
+    const agent = makeAgent();
+
+    await handlerOf(plugin, 'agent/created')({ agent, source: 'startup' });
+
+    expect(agent.inject).toHaveBeenCalledTimes(1);
+    expect(agent.inject.mock.calls[0]?.[0]?.content).toEqual([{ type: 'text', text: expected }]);
+  });
+
+  it('delegates pre-execute to next on team timeout, unparseable non-zero exit, malformed JSON and spawn errors', async () => {
     writeTeamHooks(teamHooksFile, { PreToolUse: teamEntry(0.05) });
     const plugin = await loadPlugin();
     const exec = { name: 'pwsh', arguments: {}, agent: makeAgent(), host: { cwd: fixture.dir } };
@@ -320,10 +358,15 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
     await new Promise((resolve) => setTimeout(resolve, 800));
     expect(fixture.completed('pre-complete')).toBe(false);
 
-    fixture.setControl({ events: { 'PreToolUse:team': { exitCode: 3, stdout: JSON.stringify({ block: 'ignored' }) } } });
+    fixture.setControl({ events: { 'PreToolUse:team': { exitCode: 1, stdout: JSON.stringify({ block: 'still blocks after a non-zero exit' }) } } });
     const exitNext = vi.fn(async () => downstream);
-    await expect(handlerOf(plugin, 'tools/pre-execute')(exec, exitNext)).resolves.toEqual(downstream);
-    expect(exitNext).toHaveBeenCalledTimes(1);
+    await expect(handlerOf(plugin, 'tools/pre-execute')(exec, exitNext)).resolves.toEqual({ kind: 'deny', reason: 'still blocks after a non-zero exit' });
+    expect(exitNext).not.toHaveBeenCalled();
+
+    fixture.setControl({ events: { 'PreToolUse:team': { exitCode: 1, stdout: 'garbage from a failed child' } } });
+    const failedNext = vi.fn(async () => downstream);
+    await expect(handlerOf(plugin, 'tools/pre-execute')(exec, failedNext)).resolves.toEqual(downstream);
+    expect(failedNext).toHaveBeenCalledTimes(1);
 
     fixture.setControl({ events: { 'PreToolUse:team': { stdout: '{not json' } } });
     const badJsonNext = vi.fn(async () => downstream);
@@ -405,7 +448,7 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
     fixture.setControl({ events: { 'PostToolUse:team': { stdout: JSON.stringify({ context: 'Extra context' }) } } });
     const acceptNext = vi.fn(async () => ({ kind: 'accept', value: 'v', additionalContexts: [existingContext] }));
     const accepted = await handlerOf(plugin, 'tools/post-execute')(exec, result, acceptNext) as {
-      kind: string; value: string; additionalContexts: Array<Record<string, any>>;
+      kind: string; value: string; additionalContexts: TestMessage[];
     };
     expect(accepted.kind).toBe('accept');
     expect(accepted.value).toBe('v');
@@ -420,11 +463,21 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
 
     fixture.setControl({ events: { 'PostToolUse:team': { stdout: JSON.stringify({ block: 'both', context: 'both context' }) } } });
     const both = await handlerOf(plugin, 'tools/post-execute')(exec, result, async () => ({ kind: 'accept' })) as {
-      kind: string; feedback: Array<{ type: string; text: string }>; additionalContexts: Array<Record<string, any>>;
+      kind: string; feedback: Array<{ type: string; text: string }>; additionalContexts: TestMessage[];
     };
     expect(both.kind).toBe('block');
     expect(both.feedback).toEqual([{ type: 'text', text: 'both' }]);
     expect(both.additionalContexts[0]?.content).toEqual([{ type: 'text', text: 'both context' }]);
+
+    fixture.setControl({ events: { 'PostToolUse:team': { exitCode: 1, stdout: JSON.stringify({ context: 'context after a non-zero exit' }) } } });
+    const nonzero = await handlerOf(plugin, 'tools/post-execute')(exec, result, async () => ({ kind: 'accept' })) as {
+      additionalContexts?: Array<{ content: Array<{ text: string }> }>;
+    };
+    expect(nonzero.additionalContexts?.[0]?.content).toEqual([{ type: 'text', text: 'context after a non-zero exit' }]);
+
+    fixture.setControl({ events: { 'PostToolUse:team': { exitCode: 1, stdout: 'garbage from a failed child' } } });
+    const failed = await handlerOf(plugin, 'tools/post-execute')(exec, result, async () => ({ kind: 'accept', value: 1 }));
+    expect(failed).toEqual({ kind: 'accept', value: 1 });
   });
 
   it('delegates post-execute to next on team hook timeout, malformed JSON and unexpected errors', async () => {
@@ -529,7 +582,7 @@ describe('generated DSH Cordis plugin apply(ctx, config)', () => {
     fixture.setControl({
       events: {
         stop: { delayMs: 400, completeFile: 'stop-complete' },
-        'Stop:team': { exitCode: 2, stdout: JSON.stringify({ block: 'ignored' }) },
+        'Stop:team': { exitCode: 2, stdout: 'not a contract reply' },
       },
     });
     const timeoutPlugin = await loadPlugin({ config: { timeouts: { stop: 0.05 } } });

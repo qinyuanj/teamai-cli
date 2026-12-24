@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { existsSync, realpathSync } from 'node:fs';
 import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import { z } from 'zod';
-import { readJson, readJsonObject, writeJson, writeJsonKeepingComments, readFileSafe, writeFile, ensureDir, pathExists, remove } from './utils/fs.js';
+import { readJson, readJsonObject, writeJson, writeJsonKeepingComments, readFileSafe, writeFile, ensureDir, pathExists } from './utils/fs.js';
 import { log } from '@teamai/shared/log';
 import { mapStrings, type JsonSyntax, isJsonObject, JsonValueSchema, type JsonValue } from '@teamai/shared/json';
 import {
@@ -4200,8 +4200,6 @@ export async function reconcileHooksToAllTools(
     /** Collects the tools whose hook files a write failure left as they were. */
     unwritten?: string[];
     codexTrust?: CodexTrustPolicy;
-    /** Test seam: the generated DSH plugin source to reconcile instead of the default builder. */
-    dshPluginSource?: string;
     /** The tools whose records stay: another copy of their hooks could not be cleaned, and a retry needs them (#1221). */
     keepRecordsFor?: ReadonlySet<string>;
   } = {},
@@ -4245,8 +4243,7 @@ export async function reconcileHooksToAllTools(
 
   // A bridged tool keeps its user hooks in HOME, so a project install gates its team hooks there, as for ZCode.
   // Before the adapter: Kiro's and Hermes's hook entries are written from this file.
-  const reconcileBridged = async (tool: string): Promise<void> => {
-    if (!opts.removeAll && !await isBridgedToolInstalled(tool, baseDir, opts.installedBaseDir)) return;
+  const bridgedOptions = (tool: string): ReconcileHooksOptions => {
     const homeHooks = opts.scope === 'project';
 
     const options: ReconcileHooksOptions = {
@@ -4261,6 +4258,13 @@ export async function reconcileHooksToAllTools(
     if (homeHooks && opts.removeAll) options.teamOnly = true;
 
     if (opts.teamHookChildRoots) options.teamHookChildRoots = opts.teamHookChildRoots;
+
+    return options;
+  };
+
+  const reconcileBridged = async (tool: string): Promise<void> => {
+    if (!opts.removeAll && !await isBridgedToolInstalled(tool, baseDir, opts.installedBaseDir)) return;
+    const options = bridgedOptions(tool);
     await reconcileBridgedTeamHooks(tool, defs, options);
   };
 
@@ -4426,17 +4430,15 @@ export async function reconcileHooksToAllTools(
       if (opts.settingsOnly) continue;
 
       try {
-        const { reconcileDshHooks } = await import('./dsh-hooks.js');
-        await reconcileDshHooks(defs, {
+        const { reconcileDshHooks, removeDshBridgedTeamHooks } = await import('./dsh-hooks.js');
+        await reconcileDshHooks({
           manifestPath: teamManifestPath,
           removeAll: opts.removeAll,
           builtinOverride: opts.builtinOverride,
-          heldTeamHookIds: opts.heldTeamHookIds,
-          pluginSource: opts.dshPluginSource,
         });
-        await reconcileBridged(tool);
 
-        if (opts.removeAll && opts.scope !== 'project') await remove(bridgedTeamHookFile(tool));
+        if (opts.removeAll) await removeDshBridgedTeamHooks(bridgedOptions(tool));
+        else await reconcileBridged(tool);
       } catch (e) {
         log.warn(`Failed to reconcile DeepSeek Harness hooks: ${e instanceof Error ? e.message : String(e)}`);
         opts.unwritten?.push(tool);
