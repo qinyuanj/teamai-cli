@@ -9,7 +9,7 @@ export const tools = {
     skills: { user: [{ base: 'home', path: '.dsh/skills', evidence: 'verified' }], project: 'unknown' },
     rules: {
       user: { channel: 'inline', label: 'DeepSeek Harness AGENTS.md' },
-      project: { channel: 'session-hook', probe: 'dsh-session-start', evidence: 'source' },
+      project: { channel: 'session-hook', probe: 'dsh-session-start', evidence: 'verified' },
     },
     blocks: {
       user: { channel: 'file', file: { in: 'home', path: '.dsh/AGENTS.md' }, reads: [{ base: 'home', path: '.dsh/AGENTS.md', evidence: 'source' }] },
@@ -22,7 +22,7 @@ export const tools = {
       user: { format: 'dsh', reads: [{ base: 'home', path: '.dsh/cordis.patch.yml', evidence: 'source' }] },
       project: 'none',
     },
-    hooks: { user: { channel: 'adapter', adapter: 'dsh-hooks', evidence: 'source' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
+    hooks: { user: { channel: 'adapter', adapter: 'dsh-hooks', evidence: 'verified' }, self: 'user', subagentStop: false, stopReply: true, shell: 'system', teamHooks: 'home', needsBundle: false },
     sessions: 'none',
     launch: 'none',
     autoCompact: 'dsh',
