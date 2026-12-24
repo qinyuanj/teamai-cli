@@ -102,13 +102,13 @@ teamai 为每个工具把每类 Agent 资源写到哪里，以及工具读取哪
 | CodeBuddy | ? | ✓d | ✓d | ✓s | ✓v | ✓t | ✓d | ✓t<sup>1</sup> | ✓s |
 | OpenClaw | ◐d | +d | ? | ✓s | +s | +s<sup>22</sup> | ✓d | ◐s<sup>23</sup> | ✓s<sup>24</sup> |
 | Hermes | ◐s | +s | ? | ✓v | +s | +s<sup>22</sup> | ✓s | ✓s<sup>25</sup> | ✓s<sup>26</sup> |
-| DeepSeek Harness | ✗s | +s | ? | ✓s | ✓t<sup>2</sup> | +s<sup>27</sup> | +s | ◐s<sup>28</sup> | —t |
-| WorkBuddy | ? | ✓t | ✓t | ✓t | ? | ✓t | ✓t | ✓t<sup>29</sup> | ? |
-| WorkBuddy Pro | ? | ✓t | ✓t | ✓t | ? | ✓t | ✓t | ✓t<sup>29</sup> | ? |
-| OpenCode | ? | ✓t | ✓d | ✓v | ✓t<sup>2</sup> | ✓v | ✓v | ✓t<sup>1</sup> | ✓v<sup>30</sup> |
-| Muse Code | ✓t | +v | ? | ✓t | ✓v | ✓t | ✓v | ✓t<sup>1</sup> | ✓t<sup>31</sup> |
-| Antigravity | ✓v<sup>32</sup> | ✓v | ✓d | ✓v | ✓v | ◐v<sup>33</sup> | ✓v | ✓t<sup>34</sup> | ✓t<sup>35</sup> |
-| Grok | ? | ✓s | ✓d<sup>36</sup> | ? | ? | +s<sup>37</sup> | ✓s | ? | +s<sup>38</sup> |
+| DeepSeek Harness | ✗s | +s | ? | ✓s | ✓t<sup>2</sup> | +s<sup>27</sup> | +s | ◐s<sup>28</sup> | ✓s<sup>29</sup> |
+| WorkBuddy | ? | ✓t | ✓t | ✓t | ? | ✓t | ✓t | ✓t<sup>30</sup> | ? |
+| WorkBuddy Pro | ? | ✓t | ✓t | ✓t | ? | ✓t | ✓t | ✓t<sup>30</sup> | ? |
+| OpenCode | ? | ✓t | ✓d | ✓v | ✓t<sup>2</sup> | ✓v | ✓v | ✓t<sup>1</sup> | ✓v<sup>31</sup> |
+| Muse Code | ✓t | +v | ? | ✓t | ✓v | ✓t | ✓v | ✓t<sup>1</sup> | ✓t<sup>32</sup> |
+| Antigravity | ✓v<sup>33</sup> | ✓v | ✓d | ✓v | ✓v | ◐v<sup>34</sup> | ✓v | ✓t<sup>35</sup> | ✓t<sup>36</sup> |
+| Grok | ? | ✓s | ✓d<sup>37</sup> | ? | ? | +s<sup>38</sup> | ✓s | ? | +s<sup>39</sup> |
 
 注：
 
@@ -140,16 +140,17 @@ teamai 为每个工具把每类 Agent 资源写到哪里，以及工具读取哪
 26. runs from teamai's team-hook bridge, which can block a tool call; Hermes's shell-hook source
 27. zstd session files need a newer Node than 20
 28. the subagent tool with the fresh spawn backend, not fork; the minimal preset leaves it out; not run
-29. CodeBuddy's engine, whose session judges its skill-driven run; not run
-30. runs from teamai's team-hook bridge, which can block a tool call; OpenCode 1.18.23 ran a team hook through it
-31. #1224 writes them to settings.json; not rerun
-32. agy 1.4.8 run_command inherits the environment agy starts in
-33. agy 1.4.10 session read 2026-10-31; it names no model, so its tokens show unpriced
-34. invoke_subagent starts a fresh conversation that gets only its prompt (agy 1.4.8); no session variable, so the session names its tool with --tools; not run
-35. runs from teamai's team-hook bridge, which can block a tool call; the dispatcher hands it a Claude payload
-36. headless --always-approve
-37. usage.json session totals
-38. Claude-shaped ~/.grok/hooks/teamai.json
+29. runs from teamai's team-hook bridge, which can block a tool call; DSH's Cordis plugin source
+30. CodeBuddy's engine, whose session judges its skill-driven run; not run
+31. runs from teamai's team-hook bridge, which can block a tool call; OpenCode 1.18.23 ran a team hook through it
+32. #1224 writes them to settings.json; not rerun
+33. agy 1.4.8 run_command inherits the environment agy starts in
+34. agy 1.4.10 session read 2026-10-31; it names no model, so its tokens show unpriced
+35. invoke_subagent starts a fresh conversation that gets only its prompt (agy 1.4.8); no session variable, so the session names its tool with --tools; not run
+36. runs from teamai's team-hook bridge, which can block a tool call; the dispatcher hands it a Claude payload
+37. headless --always-approve
+38. usage.json session totals
+39. Claude-shaped ~/.grok/hooks/teamai.json
 
 ## 工具实例
 

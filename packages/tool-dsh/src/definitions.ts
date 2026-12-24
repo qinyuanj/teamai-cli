@@ -40,7 +40,7 @@ export const tools = {
       tokens: { cell: '+s', note: 'zstd session files need a newer Node than 20' },
       aiBackend: '+s',
       sessionJudge: { cell: '◐s', note: 'the subagent tool with the fresh spawn backend, not fork; the minimal preset leaves it out; not run' },
-      agentHooks: '—t',
+      agentHooks: { cell: '✓s', note: "runs from teamai's team-hook bridge, which can block a tool call; DSH's Cordis plugin source" },
     },
   },
 } as const satisfies Record<string, ToolDescriptor>;
