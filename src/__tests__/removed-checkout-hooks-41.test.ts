@@ -92,24 +92,38 @@ afterEach(() => {
 });
 
 describe('removed-checkout hook cleanup in a shared HOME manifest (#41)', () => {
-  it('keeps another project\'s gated entry when its checkout path is missing', async () => {
+  it('keeps another project\'s gated entry when its checkout path is missing while pruning this project\'s stale gate', async () => {
     makeRepo(main);
+    const feature = path.join(root, 'feature-wt');
+    git(main, 'worktree', 'add', '-q', '-b', 'feature', feature);
     const project = path.join(root, 'other-project');
     makeRepo(project);
     const dataMain = path.join(root, 'data-main');
     const dataOther = path.join(root, 'data-other');
+    await writeWorkspaceRoot(dataMain, main);
+    await writeWorkspaceRoot(dataMain, feature);
 
     await reconcile(main, dataMain);
+    await reconcile(feature, dataMain);
     await reconcile(project, dataOther);
+    expect(hookCommands()).toHaveLength(3);
+
+    git(main, 'worktree', 'remove', '--force', feature);
     fs.rmSync(project, { recursive: true, force: true });
+    expect(fs.existsSync(feature)).toBe(false);
     expect(fs.existsSync(project)).toBe(false);
+    const stale = await staleWorkspaces(dataMain, main);
+    expect(stale.some(({ root }) => root !== null && path.resolve(root) === path.resolve(feature))).toBe(true);
 
     await reconcile(main, dataMain);
 
+    // The A worktree went through the staleRoots branch; B's own missing gate is not this project's to prune.
+    expect((await staleWorkspaces(dataMain, main)).some(({ root }) => root !== null && path.resolve(root) === path.resolve(feature))).toBe(true);
     const commands = hookCommands();
     const recorded = manifestCommands();
     expect(commands).toHaveLength(2);
     expect(recorded.sort()).toEqual([...commands].sort());
+    expect(commands.some((command) => command.includes(feature))).toBe(false);
     expect(commands.some((command) => command.includes(project))).toBe(true);
     expect(commands.some((command) => command.includes(main))).toBe(true);
   });
