@@ -153,6 +153,10 @@ describe('bridged team hooks of a removed worktree (#41, real CLI)', () => {
     repo.git(repo.main, 'worktree', 'remove', '--force', repo.feature);
     expect(fs.existsSync(repo.feature)).toBe(false);
 
+    const silent = repo.teamai(['pull', '--silent'], repo.main);
+    expect(silent.code, silent.output).toBe(0);
+    for (const tool of TOOLS) expectConsistent(repo, tool, [repo.main]);
+
     const unchanged = repo.teamai(['pull'], repo.main);
     expect(unchanged.code, unchanged.output).toBe(0);
     expect(unchanged.output).toContain('Already synced at');
