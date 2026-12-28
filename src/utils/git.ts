@@ -1997,12 +1997,12 @@ export async function nearestGitEntry(dir: string): Promise<string | null> {
 }
 
 /**
- * Whether `root/.git` is there, certainly gone (ENOENT/ENOTDIR), or unknown because the filesystem failed
- * (EACCES, EPERM, EIO, a busy mount): only the two absence codes prove a checkout was removed (#41).
+ * Whether `file` is there, certainly gone (ENOENT/ENOTDIR), or unknown because the filesystem failed
+ * (EACCES, EPERM, EIO, a busy mount): only the two absence codes prove a path was removed (#41).
  */
-async function gitEntryState(root: string): Promise<'present' | 'absent' | 'unknown'> {
+export async function pathEntryState(file: string): Promise<'present' | 'absent' | 'unknown'> {
   try {
-    await fs.promises.lstat(path.join(root, '.git'));
+    await fs.promises.lstat(file);
 
     return 'present';
   } catch (error) {
@@ -2010,6 +2010,10 @@ async function gitEntryState(root: string): Promise<'present' | 'absent' | 'unkn
 
     return code === 'ENOENT' || code === 'ENOTDIR' ? 'absent' : 'unknown';
   }
+}
+
+async function gitEntryState(root: string): Promise<'present' | 'absent' | 'unknown'> {
+  return pathEntryState(path.join(root, '.git'));
 }
 
 /**
@@ -2163,10 +2167,11 @@ export async function completeWorktreeList(cwd: string, commonDir: string): Prom
 /**
  * Every worktree root git currently registers for the repository containing `cwd`, including a prunable
  * entry whose checkout directory is missing or unreadable: the registration still names the checkout, so a
- * caller deciding whether to drop its records keeps it (#41). Null when git cannot list the worktrees.
+ * caller deciding whether to drop its records keeps it (#41). Git before 2.36 has no `-z`, so the
+ * newline-split list names them too; null only when git cannot list the worktrees either way.
  */
 export async function registeredWorktreeRoots(cwd?: string): Promise<string[] | null> {
-  const entries = await readWorktreeList(cwd);
+  const entries = await readWorktreeList(cwd) ?? await readWorktreeList(cwd, true);
 
   if (!entries) return null;
   const commonDir = await gitCommonDir(path.resolve(cwd ?? process.cwd()));

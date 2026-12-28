@@ -13,6 +13,22 @@ import type { LocalConfig, TeamaiConfig } from '../types.js';
 // path that cannot be read now is not proof of a removed checkout, and a worktree
 // still registered with Git stays live while its directory is unavailable.
 
+const oldGit = vi.hoisted(() => ({ rejectZ: false, rejectAll: false }));
+vi.mock('@teamai/shared/exec', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@teamai/shared/exec')>();
+  const execCommand: typeof actual.execCommand = (command, args, options) => {
+    const worktreeList = command === 'git' && args.includes('worktree') && args.includes('list');
+
+    if (worktreeList && (oldGit.rejectAll || oldGit.rejectZ && args.includes('-z'))) {
+      return Promise.resolve({ code: 129, stdout: '', stderr: 'error: unknown switch `z\'\n' });
+    }
+
+    return actual.execCommand(command, args, options);
+  };
+
+  return { ...actual, execCommand };
+});
+
 const TOOLS = ['opencode', 'pi'] as const;
 
 interface HookFile {
@@ -83,6 +99,8 @@ beforeEach(() => {
   delete process.env.PI_CODING_AGENT_DIR;
   fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
   fs.mkdirSync(path.join(home, '.pi', 'agent'), { recursive: true });
+  oldGit.rejectZ = false;
+  oldGit.rejectAll = false;
   fs.mkdirSync(path.join(teamRepo, 'hooks'), { recursive: true });
   fs.writeFileSync(path.join(teamRepo, 'hooks', 'hooks.yaml'), [
     'hooks:', '  - id: hello', '    description: Greet session', '    event: SessionStart', '    command: echo hello-from-team', '',
@@ -90,6 +108,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  oldGit.rejectZ = false;
+  oldGit.rejectAll = false;
   vi.restoreAllMocks();
   for (const [name, value] of Object.entries(saved)) {
     if (value === undefined) delete process.env[name];
@@ -178,5 +198,35 @@ describe('checkout liveness is conservative (#41)', () => {
     fs.mkdirSync(path.join(checkout, '.git'), { recursive: true });
 
     expect([await isLiveCheckout(checkout, path.join(root, 'common')), await isLiveProjectCheckout(checkout, checkout)]).toEqual([true, true]);
+  });
+});
+
+describe('worktree registration on git before 2.36 (#41 review)', () => {
+  it('finds a removed worktree stale when worktree list -z is unavailable', async () => {
+    makeRepo(main);
+    const feature = path.join(root, 'feature-wt');
+    git(main, 'worktree', 'add', '-q', '-b', 'feature', feature);
+    const dataHome = path.join(root, 'data');
+    await writeWorkspaceRoot(dataHome, main);
+    await writeWorkspaceRoot(dataHome, feature);
+    git(main, 'worktree', 'remove', '--force', feature);
+    oldGit.rejectZ = true;
+
+    const stale = await staleWorkspaces(dataHome, main);
+
+    expect(stale.some(({ root: staleRoot }) => staleRoot !== null && path.resolve(staleRoot) === path.resolve(feature))).toBe(true);
+  });
+
+  it('keeps a candidate when git cannot list worktrees either way', async () => {
+    makeRepo(main);
+    const feature = path.join(root, 'feature-wt');
+    git(main, 'worktree', 'add', '-q', '-b', 'feature', feature);
+    const dataHome = path.join(root, 'data');
+    await writeWorkspaceRoot(dataHome, main);
+    await writeWorkspaceRoot(dataHome, feature);
+    git(main, 'worktree', 'remove', '--force', feature);
+    oldGit.rejectAll = true;
+
+    expect(await staleWorkspaces(dataHome, main)).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import fse from 'fs-extra';
@@ -25,15 +26,20 @@ vi.mock('../config.js', async (importOriginal) => ({
   saveStateForScope: vi.fn(async (next: Record<string, unknown>) => { state.current = structuredClone(next); }),
 }));
 
-vi.mock('../utils/git.js', async (importOriginal) => ({
-  createGit: (await importOriginal<typeof import('../utils/git.js')>()).createGit,
-  pullRepo: vi.fn().mockResolvedValue('already up to date'),
-  getHeadRev: vi.fn().mockResolvedValue('abc1234'),
-  listWorktrees: vi.fn().mockResolvedValue([]),
-  gitCommonDir: vi.fn().mockResolvedValue(null),
-  nearestGitEntry: vi.fn().mockResolvedValue(null),
-  resolveAnchors: vi.fn().mockResolvedValue(null),
-}));
+vi.mock('../utils/git.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../utils/git.js')>();
+
+  return {
+    createGit: actual.createGit,
+    pathEntryState: actual.pathEntryState,
+    pullRepo: vi.fn().mockResolvedValue('already up to date'),
+    getHeadRev: vi.fn().mockResolvedValue('abc1234'),
+    listWorktrees: vi.fn().mockResolvedValue([]),
+    gitCommonDir: vi.fn().mockResolvedValue(null),
+    nearestGitEntry: vi.fn().mockResolvedValue(null),
+    resolveAnchors: vi.fn().mockResolvedValue(null),
+  };
+});
 
 vi.mock('@teamai/shared/log', () => ({
   log: { info: vi.fn(), success: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), persist: vi.fn(), dim: vi.fn() },
@@ -178,5 +184,38 @@ describe('checkout preparation runs postDeploy (#1424)', () => {
 
     expect(reconcileTeamHooksForConfig).not.toHaveBeenCalled();
     expect(fse.existsSync(projectRoot)).toBe(false);
+  });
+
+  it.each(['EACCES', 'EPERM', 'EIO', 'EBUSY'])('session-start: a marker check that fails with %s does not stop the pull', async (code) => {
+    vi.mocked(reconcileTeamHooksForConfig).mockClear();
+    const marker = path.join(projectRoot, '.git');
+    const originalLstat = fs.promises.lstat;
+    const originalPathExists = fse.pathExists;
+    const spy = vi.spyOn(fs.promises, 'lstat').mockImplementation((file => {
+      const target = String(file);
+
+      if (target === marker || target === projectRoot) {
+        return Promise.reject(Object.assign(new Error(code), { code }));
+      }
+
+      return originalLstat(file);
+    }) as typeof fs.promises.lstat);
+    const existsSpy = vi.spyOn(fse, 'pathExists').mockImplementation(((file: string) => {
+      const target = String(file);
+
+      if (target === marker || target === projectRoot) return Promise.resolve(false);
+
+      return originalPathExists(file);
+    }) as typeof fse.pathExists);
+
+    try {
+      await pull({ silent: true, sessionStart: true });
+    } finally {
+      spy.mockRestore();
+      existsSpy.mockRestore();
+    }
+
+    expect(reconcileTeamHooksForConfig).toHaveBeenCalled();
+    expect(fse.existsSync(projectRoot)).toBe(true);
   });
 });
