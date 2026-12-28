@@ -13,6 +13,7 @@
  */
 
 import path from 'node:path';
+import { lstat } from 'node:fs/promises';
 import { z } from 'zod';
 import { runHookCommand, type HookRun } from './hook-command.js';
 import { HookStdinSchema, stdinString, type HookStdin } from './hook-dispatch.js';
@@ -21,6 +22,7 @@ import { channelsOf } from './tool-registry.js';
 import { areTeamHooksDisabled, getTeamaiHomeDir, TEAMAI_AGENT_HOOK_PREFIX } from './types.js';
 import { JsonValueSchema } from '@teamai/shared/json';
 import { readJsonObject } from './utils/fs.js';
+import { gatedProjectRoot } from './utils/project-gate.js';
 import { log } from '@teamai/shared/log';
 
 /** How a host reads a bridge's answer. */
@@ -341,12 +343,28 @@ async function runEvent(tool: string, event: string, teamHooks: TeamHooks, host:
   // The kill switch stops the team's hooks a pull applied; the local agent's are not the team's.
   const teamHooksOff = areTeamHooksDisabled();
 
-  const hooks = (teamHooks[event] ?? [])
+  const candidates = (teamHooks[event] ?? [])
     .filter((entry) => !teamHooksOff || entry.description?.startsWith(TEAMAI_AGENT_HOOK_PREFIX))
     .filter((entry) => !event.endsWith('ToolUse') || selects(entry.matcher, names))
     .flatMap((entry) => entry.hooks.flatMap(({ command, timeout }) => command !== undefined
       ? [{ id: /^\[teamai:(?:agent-)?hook:([^\]]+)\]/.exec(entry.description ?? '')?.[1] ?? 'team', command, timeout: timeout ?? 60 }]
       : []));
+
+  // A gate whose root is certainly absent cannot match any session's $PWD: skip it before spawning its shell (#41).
+  // Only lstat's ENOENT/ENOTDIR prove absence; any other failure leaves the decision to the gate itself.
+  const gates = [...new Set(candidates.flatMap(({ command }) => gatedProjectRoot(command) ?? []))];
+
+  const absent = new Map(await Promise.all(gates.map(async (root) => {
+    const missing = await lstat(root).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT' || error.code === 'ENOTDIR');
+
+    return [root, missing] as const;
+  })));
+
+  const hooks = candidates.filter(({ command }) => {
+    const root = gatedProjectRoot(command);
+
+    return root === null || absent.get(root) !== true;
+  });
 
   const runs = await Promise.all(hooks.map(async (hook) => ({
     hook, run: await runHookCommand(hook.command, { cwd, timeout: hook.timeout, stdin: JSON.stringify(payload) }),

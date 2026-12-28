@@ -12,7 +12,7 @@ import {
 } from './resources/desired.js';
 import type { IndexedSkills, UnreadableFile } from './utils/search-index.js';
 import { detectProjectConfig, describeUnreadableConfig, loadLocalConfigForScope, loadTeamConfig, loadStateForScope, refreshRoleAssignment, saveStateForScope, saveLocalConfigForScope } from './config.js';
-import { getHeadRev, getHeadCommit, createGit, getDefaultBranch, completeWorktreeList, gitCommonDir, isLiveCheckout, isLiveProjectCheckout, listWorktrees, resolveAnchors } from './utils/git.js';
+import { getHeadRev, getHeadCommit, createGit, getDefaultBranch, completeWorktreeList, gitCommonDir, isLiveCheckout, isLiveProjectCheckout, listWorktrees, pathEntryState, resolveAnchors } from './utils/git.js';
 import { publishQueuedLearnings } from './utils/learnings-publish.js';
 import { pendingLearningsDir } from './utils/pending-learnings.js';
 import { indexableLearningsRoots } from './utils/learnings-roots.js';
@@ -1375,12 +1375,15 @@ export async function deliveringCheckoutRecord(localConfig: LocalConfig, state?:
  * How a `once` preparation sees its checkout removed under it (#1424): the
  * `.git` the checkout had when the pass began is gone, or the folder itself
  * when it had none. The pass then stops before its next write phase, so it
- * never creates the folder again, and runs no postDeploy there.
+ * never creates the folder again, and runs no postDeploy there. Only
+ * ENOENT/ENOTDIR prove the marker gone; another filesystem failure leaves the
+ * pull running (#41 review).
  */
 async function watchCheckoutRemoval(root: string): Promise<() => Promise<boolean>> {
-  const marker = await pathExists(path.join(root, '.git')) ? path.join(root, '.git') : root;
+  const dotGit = path.join(root, '.git');
+  const marker = await pathEntryState(dotGit) === 'present' ? dotGit : root;
 
-  return async () => !await pathExists(marker);
+  return async () => await pathEntryState(marker) === 'absent';
 }
 
 /**
@@ -1919,6 +1922,9 @@ async function pullForScope(
   const scopeLabel = installScopeName(localConfig.scope);
   const revisionField = policy.revisionField ?? 'lastPullRev';
   const checkoutRemoved = policy.checkoutRemoved ?? (async () => false);
+
+  // A removed checkout stops before this pass seeds roots or reconciles hooks (#41).
+  if (await checkoutRemoved()) return;
 
   const targetsField = revisionField === 'lastPullRev'
     ? 'lastPullTargets' as const
@@ -4077,7 +4083,7 @@ export async function pull(
     }
   }
 
-  if (options.prepareCheckout === 'once' && projectConfig?.projectRoot) checkoutRemoved = await watchCheckoutRemoval(projectConfig.projectRoot);
+  if (projectConfig?.projectRoot && (options.prepareCheckout === 'once' || options.sessionStart)) checkoutRemoved = await watchCheckoutRemoval(projectConfig.projectRoot);
 
   // 3. Project scope.
   if (projectConfig) {
@@ -4086,6 +4092,8 @@ export async function pull(
 
     try {
       if (await lockScope(projectConfig)) {
+        if (await checkoutRemoved()) return;
+
         if (!options.dryRun && !options.inline) await runTeamScript(projectConfig, 'prePull');
         const undelivered = options.prepareCheckout === 'once' && !await deliveringCheckoutRecord(projectConfig);
 

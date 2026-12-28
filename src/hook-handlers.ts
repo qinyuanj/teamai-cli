@@ -152,7 +152,8 @@ const pullHandler: HookHandler = {
 
     try {
       const { seedProjectAgentRoot } = await import('./project-agent-root.js');
-      await seedProjectAgentRoot(tool, cwd);
+
+      if (cwd === undefined || await pathExists(cwd)) await seedProjectAgentRoot(tool, cwd);
     } catch (e) {
       log.debug(`hook-dispatch: seedProjectAgentRoot failed: ${e instanceof Error ? e.message : String(e)}`);
     }
