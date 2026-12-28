@@ -1997,24 +1997,53 @@ export async function nearestGitEntry(dir: string): Promise<string | null> {
 }
 
 /**
+ * Whether `root/.git` is there, certainly gone (ENOENT/ENOTDIR), or unknown because the filesystem failed
+ * (EACCES, EPERM, EIO, a busy mount): only the two absence codes prove a checkout was removed (#41).
+ */
+async function gitEntryState(root: string): Promise<'present' | 'absent' | 'unknown'> {
+  try {
+    await fs.promises.lstat(path.join(root, '.git'));
+
+    return 'present';
+  } catch (error) {
+    const code = errnoCode(error);
+
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'absent' : 'unknown';
+  }
+}
+
+/**
  * Whether `root` is still a checkout of the repository whose common directory
  * is `commonDir` (see gitCommonDir): it holds a `.git` entry, and git there
  * names the same common directory. A removed worktree fails the first test, a
  * pruned one the second. Probed per checkout because `git worktree list` does
  * not list the main checkout of a `--separate-git-dir` repo or a submodule
- * (#993).
+ * (#993). A marker that exists but git cannot read is unknown, not gone, and
+ * counts as live so a temporarily unavailable checkout keeps its records (#41).
  */
 export async function isLiveCheckout(root: string, commonDir: string): Promise<boolean> {
-  if (!await fse.pathExists(path.join(root, '.git'))) return false;
+  const entry = await gitEntryState(root);
 
-  return await gitCommonDir(root) === commonDir;
+  if (entry === 'absent') return false;
+
+  if (entry === 'unknown') return true;
+
+  const found = await gitCommonDir(root);
+
+  return found === null || found === commonDir;
 }
 
-/** A live checkout sharing a TeamAI identity, including inherited submodule clones. */
+/** A live checkout sharing a TeamAI identity, including inherited submodule clones. Unknown reads count as live (#41). */
 export async function isLiveProjectCheckout(root: string, repoAnchor: string): Promise<boolean> {
-  if (!await fse.pathExists(path.join(root, '.git'))) return false;
+  const entry = await gitEntryState(root);
 
-  return (await resolveAnchors(root))?.repoAnchor === repoAnchor;
+  if (entry === 'absent') return false;
+
+  if (entry === 'unknown') return true;
+
+  const anchors = await resolveAnchors(root);
+
+  return anchors === null || anchors.repoAnchor === repoAnchor;
 }
 
 /** Recover a checkout from a persisted identity without treating a Git directory as one. */
@@ -2129,6 +2158,20 @@ export async function completeWorktreeList(cwd: string, commonDir: string): Prom
   if (!entries || entries.some((entry) => !entry.bare && entry.path === commonDir)) return null;
 
   return [...new Set(listedCheckouts(entries, commonDir).flatMap((entry) => [entry.listed, entry.path]))];
+}
+
+/**
+ * Every worktree root git currently registers for the repository containing `cwd`, including a prunable
+ * entry whose checkout directory is missing or unreadable: the registration still names the checkout, so a
+ * caller deciding whether to drop its records keeps it (#41). Null when git cannot list the worktrees.
+ */
+export async function registeredWorktreeRoots(cwd?: string): Promise<string[] | null> {
+  const entries = await readWorktreeList(cwd);
+
+  if (!entries) return null;
+  const commonDir = await gitCommonDir(path.resolve(cwd ?? process.cwd()));
+
+  return [...new Set(entries.flatMap((entry) => entry.bare || entry.path === commonDir ? [] : [entry.listed, entry.path]))];
 }
 
 /**

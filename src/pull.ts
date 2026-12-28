@@ -1920,6 +1920,9 @@ async function pullForScope(
   const revisionField = policy.revisionField ?? 'lastPullRev';
   const checkoutRemoved = policy.checkoutRemoved ?? (async () => false);
 
+  // A removed checkout stops before this pass seeds roots or reconciles hooks (#41).
+  if (await checkoutRemoved()) return;
+
   const targetsField = revisionField === 'lastPullRev'
     ? 'lastPullTargets' as const
     : 'lastInheritedPullTargets' as const;
@@ -4077,7 +4080,7 @@ export async function pull(
     }
   }
 
-  if (options.prepareCheckout === 'once' && projectConfig?.projectRoot) checkoutRemoved = await watchCheckoutRemoval(projectConfig.projectRoot);
+  if (projectConfig?.projectRoot && (options.prepareCheckout === 'once' || options.sessionStart)) checkoutRemoved = await watchCheckoutRemoval(projectConfig.projectRoot);
 
   // 3. Project scope.
   if (projectConfig) {
@@ -4086,6 +4089,8 @@ export async function pull(
 
     try {
       if (await lockScope(projectConfig)) {
+        if (await checkoutRemoved()) return;
+
         if (!options.dryRun && !options.inline) await runTeamScript(projectConfig, 'prePull');
         const undelivered = options.prepareCheckout === 'once' && !await deliveringCheckoutRecord(projectConfig);
 

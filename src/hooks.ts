@@ -13,6 +13,7 @@ import {
   TEAMAI_CUSTOM_HOOK_PREFIX,
   TEAMAI_AGENT_HOOK_PREFIX,
   getManagedHooksPath,
+  getUserManagedHooksPath,
   legacyManagedHooksPath,
   resolveBaseDir,
   resolveHookScope,
@@ -65,6 +66,7 @@ import { BRIDGED_TEAM_HOOK_EVENTS, bridgedTeamHookFile, isBridgedTeamHookTool } 
 import { earlierHookAdapterDir, hookSettingsFile, installOf, locate, openclawWorkspaceDir, ownOf, toolPathUnder, workspaceHooksOf } from './locate.js';
 import { realHost, toolHome, toolHomeOf } from './tool-home.js';
 import { isWithin } from './utils/agent-path.js';
+import { gatedProjectRoot } from './utils/project-gate.js';
 
 export { claudeHookOtherHostSkip };
 
@@ -1254,26 +1256,6 @@ function skipWhenAnotherHostLoadsClaudeSettings(def: HookDef, { tool, file }: Ho
 }
 
 /**
- * Matches a POSIX gate and captures its *first* quoted root, which is always
- * the native spelling: on Windows the MSYS spelling follows as an optional
- * second test, on a non-Windows root the two are the same and only one is
- * written. Reading the native form back keeps the root comparable with the
- * Windows paths the callers hold.
- */
-const POSIX_GATE_ROOT_RE = /^if \[ "\$PWD" = ('(?:[^']|'"'"')*') \](?: \|\| \[ "\$PWD" = '(?:[^']|'"'"')*' \])? \|\| case "\$PWD" in /;
-
-/**
- * The project root a POSIX gate was rendered for, or null for an ungated or
- * cmd.exe-gated command. Only the POSIX form is read: it is the one the tools
- * that moved to the main checkout (MAIN_CHECKOUT_TEAM_HOOK_TOOLS) ever wrote.
- */
-function gatedProjectRoot(command: string): string | null {
-  const quoted = POSIX_GATE_ROOT_RE.exec(command)?.[1];
-
-  return quoted ? quoted.slice(1, -1).split(`'"'"'`).join("'") : null;
-}
-
-/**
  * The project-scope team hook file, relative to the main checkout, of each
  * tool that reads it from every linked worktree of the repository (#955):
  * Claude Code reads `<main>/.claude/settings.local.json` in a worktree without
@@ -1950,32 +1932,76 @@ async function canonicalRemovedRoot(root: string): Promise<string> {
   return realpath(root).catch(async () => parent === root ? root : path.join(await canonicalRemovedRoot(parent), path.basename(root)));
 }
 
+/** The HOME file that holds a team hook kept outside the project checkout, or null for a tool without one. */
+function homeTeamHookFile(tool: string, toolPaths: TeamaiConfig['toolPaths']): string | null {
+  const settings = toolPaths[tool]?.settings;
+
+  return isBridgedTeamHookTool(tool) ? bridgedTeamHookFile(tool)
+    : channelsOf(tool).hooks.self === 'user' && hookSettingsFormatOf(tool) !== null && settings !== undefined
+      ? hookSettingsFile(tool, getUserHome(), settings) : null;
+}
+
 /**
  * Take back the team hooks a removed checkout of this repository wrote in HOME behind its `$PWD` gate: a project
  * install of ZCode or a bridged tool. A self-mode worktree's entries there run the hook folders it delivered in its
  * own `.teamai/delivered/` (#1787). They are recorded in the checkout's `workspaces/<id>/managed-hooks.json`, which
- * pull prunes with the rest of that directory. So pull calls this once per run, just before that prune, and
- * `doctor --fix` calls it too; nothing else does.
+ * pull prunes with the rest of that directory. A non-self project records them in HOME's shared manifest instead, so
+ * only the gates of stale roots this project's workspace records prove removed are taken back there (#41). Every
+ * project hook reconcile calls this, `doctor --fix` calls it, and a full sync calls it once, just before its prune.
  */
 export async function releaseRemovedCheckoutHooks(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise<void> {
   if (localConfig.scope !== 'project' || !localConfig.projectRoot) return;
   const toolPaths = hookToolPathsForConfig(teamConfig, localConfig);
+  const stale = await staleWorkspaces(getDataHome(localConfig), localConfig.projectRoot);
 
-  for (const { root } of await staleWorkspaces(getDataHome(localConfig), localConfig.projectRoot)) {
+  if (stale.length === 0) return;
+
+  for (const { root } of stale) {
     if (root === null) continue;
     const manifestPath = getManagedHooksPath({ ...localConfig, projectRoot: root });
     const gateRoot = await canonicalRemovedRoot(root);
 
     for (const tool of Object.keys(await readManifest(manifestPath))) {
-      const settings = toolPaths[tool]?.settings;
-
-      const file = isBridgedTeamHookTool(tool) ? bridgedTeamHookFile(tool)
-        : channelsOf(tool).hooks.self === 'user' && hookSettingsFormatOf(tool) !== null && settings !== undefined
-          ? hookSettingsFile(tool, getUserHome(), settings) : null;
+      const file = homeTeamHookFile(tool, toolPaths);
 
       if (file !== null && await pathExists(file)) {
         await reconcileHooks(file, tool, [], { manifestPath, removeAll: true, teamOnly: true, teamHookProjectRoot: gateRoot });
       }
+    }
+  }
+
+  // A non-self project keeps its gated team hooks in HOME's shared manifest and files (#373). Its stale workspace
+  // records name the roots that left this repository; another project's gate, or one whose path merely cannot be
+  // read right now, is kept (#41).
+  if (isSelfMode(localConfig)) return;
+
+  const staleRoots = new Set(await Promise.all(stale.flatMap(({ root }) => root === null ? [] : [canonicalRemovedRoot(root)])));
+
+  if (staleRoots.size === 0) return;
+  const manifestPath = getUserManagedHooksPath();
+  const staleGates = new Map<string, Set<string>>();
+
+  for (const [tool, records] of Object.entries(await readManifest(manifestPath))) {
+    if (!Array.isArray(records)) continue;
+
+    const gates = new Set(records.flatMap((record) => gatedProjectRoot(record.command) ?? []));
+
+    for (const gateRoot of gates) {
+      if (!staleRoots.has(canonicalProjectRoot(gateRoot))) continue;
+      const roots = staleGates.get(tool) ?? new Set<string>();
+
+      roots.add(gateRoot);
+      staleGates.set(tool, roots);
+    }
+  }
+
+  for (const [tool, roots] of staleGates) {
+    const file = homeTeamHookFile(tool, toolPaths);
+
+    if (file === null || !await pathExists(file)) continue;
+
+    for (const gateRoot of roots) {
+      await reconcileHooks(file, tool, [], { manifestPath, removeAll: true, teamOnly: true, teamHookProjectRoot: gateRoot });
     }
   }
 }
@@ -5372,6 +5398,16 @@ export async function reconcileTeamHooksForConfig(
   // Before any reconcile reads this checkout's manifest (#993).
   await migrateLegacyManagedHooks(localConfig);
   await cleanGitDirectoryHooks(localConfig, teamConfig.toolPaths);
+
+  // Every project reconcile takes back the hooks of checkouts already removed, not only a full sync's prune (#41).
+  if (localConfig.scope === 'project' && localConfig.projectRoot && !opts.removeAll) {
+    try {
+      await releaseRemovedCheckoutHooks(teamConfig, localConfig);
+    } catch (e) {
+      log.debug(`Removed checkout hook cleanup skipped: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   const history = teamHookHistory(localConfig);
   const codexProject = await codexTeamHookProject(localConfig);
   const codexHome = codexHomeHooksFile(teamConfig, localConfig);
