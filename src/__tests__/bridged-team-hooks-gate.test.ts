@@ -4,8 +4,18 @@ import os from 'node:os';
 import path from 'node:path';
 
 const runHookCommand = vi.hoisted(() => vi.fn());
+const lstatFailure = vi.hoisted(() => ({ code: undefined as string | undefined }));
 
 vi.mock('../hook-command.js', () => ({ runHookCommand }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+
+  return {
+    ...actual,
+    lstat: (file: string) => lstatFailure.code === undefined ? actual.lstat(file)
+      : Promise.reject(Object.assign(new Error(lstatFailure.code), { code: lstatFailure.code })),
+  };
+});
 
 import { bridgedTeamHookFile, runBridgedTeamHooks } from '../bridged-team-hooks.js';
 
@@ -35,14 +45,26 @@ beforeEach(() => {
   fs.mkdirSync(home);
   fs.mkdirSync(live);
   process.env.HOME = home;
+  lstatFailure.code = undefined;
   runHookCommand.mockReset().mockImplementation(async (command: string) => ({ code: 0, stdout: command, stderr: '', timedOut: false }));
 });
 
 afterEach(() => {
   if (originalHome === undefined) delete process.env.HOME;
   else process.env.HOME = originalHome;
+  lstatFailure.code = undefined;
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+/** The POSIX gate a Windows render writes: the native spelling, then the MSYS one. */
+const windowsGate = (native: string, msys: string, command: string): string =>
+  `if [ "$PWD" = '${native}' ] || [ "$PWD" = '${msys}' ] || case "$PWD" in '${native}'/*|'${msys}'/*) true;; *) false;; esac; then (${command}); fi`;
+
+const msysPath = (native: string): string => {
+  const drive = /^([A-Za-z]):[\\/]*(.*)$/.exec(native);
+
+  return drive ? `/${drive[1].toLowerCase()}/${drive[2].replaceAll('\\', '/')}`.replace(/\/+$/, '') : native;
+};
 
 describe('a bridged team hook behind a $PWD gate whose root is absent (#41)', () => {
   it('skips the entry before spawning its shell, and still runs the live worktree and ungated entries', async () => {
@@ -74,5 +96,39 @@ describe('a bridged team hook behind a $PWD gate whose root is absent (#41)', ()
 
     expect(runHookCommand.mock.calls.map(([called]) => called)).toEqual([command]);
     expect(JSON.parse(reply.stdout)).toEqual({ context: command });
+  });
+
+  it.each(['EACCES', 'EPERM', 'EBUSY'])('keeps a gated entry whose root check fails with %s', async (code) => {
+    const command = gate(path.join(root, 'mount'), 'echo kept');
+    install({ SessionStart: [entry(command, 'kept')] });
+    lstatFailure.code = code;
+
+    const reply = await runBridgedTeamHooks('dsh', 'SessionStart', JSON.stringify({ cwd: live }));
+
+    expect(runHookCommand.mock.calls.map(([called]) => called)).toEqual([command]);
+    expect(JSON.parse(reply.stdout)).toEqual({ context: command });
+  });
+
+  it.each(['ENOENT', 'ENOTDIR'])('skips a gated entry whose root check fails with %s', async (code) => {
+    const command = gate(path.join(root, 'gone'), 'echo skipped');
+    install({ SessionStart: [entry(command, 'skipped')] });
+    lstatFailure.code = code;
+
+    const reply = await runBridgedTeamHooks('dsh', 'SessionStart', JSON.stringify({ cwd: live }));
+
+    expect(runHookCommand).not.toHaveBeenCalled();
+    expect(reply.stdout).toBe('');
+  });
+
+  it.runIf(process.platform === 'win32')('parses the native root of the two-condition Windows gate and runs only the live entry', async () => {
+    const liveCommand = windowsGate(live, msysPath(live), 'echo live-windows');
+    const away = path.join(root, 'away-windows');
+    const awayCommand = windowsGate(away, msysPath(away), 'echo away-windows');
+    install({ SessionStart: [entry(awayCommand, 'away'), entry(liveCommand, 'live-windows')] });
+
+    const reply = await runBridgedTeamHooks('dsh', 'SessionStart', JSON.stringify({ cwd: live }));
+
+    expect(runHookCommand.mock.calls.map(([called]) => called)).toEqual([liveCommand]);
+    expect(JSON.parse(reply.stdout)).toEqual({ context: liveCommand });
   });
 });
