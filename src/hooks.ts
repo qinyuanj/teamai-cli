@@ -1946,13 +1946,15 @@ function homeTeamHookFile(tool: string, toolPaths: TeamaiConfig['toolPaths']): s
  * install of ZCode or a bridged tool. A self-mode worktree's entries there run the hook folders it delivered in its
  * own `.teamai/delivered/` (#1787). They are recorded in the checkout's `workspaces/<id>/managed-hooks.json`, which
  * pull prunes with the rest of that directory. A non-self project records them in HOME's shared manifest instead, so
- * its stale workspace roots and gates of a missing checkout are taken back there too (#41). Every project hook
- * reconcile calls this, `doctor --fix` calls it, and a full sync calls it once, just before its prune.
+ * only the gates of stale roots this project's workspace records prove removed are taken back there (#41). Every
+ * project hook reconcile calls this, `doctor --fix` calls it, and a full sync calls it once, just before its prune.
  */
 export async function releaseRemovedCheckoutHooks(teamConfig: TeamaiConfig, localConfig: LocalConfig): Promise<void> {
   if (localConfig.scope !== 'project' || !localConfig.projectRoot) return;
   const toolPaths = hookToolPathsForConfig(teamConfig, localConfig);
   const stale = await staleWorkspaces(getDataHome(localConfig), localConfig.projectRoot);
+
+  if (stale.length === 0) return;
 
   for (const { root } of stale) {
     if (root === null) continue;
@@ -1968,13 +1970,15 @@ export async function releaseRemovedCheckoutHooks(teamConfig: TeamaiConfig, loca
     }
   }
 
-  // A non-self project keeps its gated team hooks in HOME's shared manifest and files (#373): its removed checkouts
-  // are the stale roots recorded in the workspace data, and gates of a missing checkout (an older release pruned the
-  // workspace directory before taking its Hooks back). Another project's live gate is kept.
+  // A non-self project keeps its gated team hooks in HOME's shared manifest and files (#373). Its stale workspace
+  // records name the roots that left this repository; another project's gate, or one whose path merely cannot be
+  // read right now, is kept (#41).
   if (isSelfMode(localConfig)) return;
 
-  const manifestPath = getUserManagedHooksPath();
   const staleRoots = new Set(await Promise.all(stale.flatMap(({ root }) => root === null ? [] : [canonicalRemovedRoot(root)])));
+
+  if (staleRoots.size === 0) return;
+  const manifestPath = getUserManagedHooksPath();
   const staleGates = new Map<string, Set<string>>();
 
   for (const [tool, records] of Object.entries(await readManifest(manifestPath))) {
@@ -1983,12 +1987,11 @@ export async function releaseRemovedCheckoutHooks(teamConfig: TeamaiConfig, loca
     const gates = new Set(records.flatMap((record) => gatedProjectRoot(record.command) ?? []));
 
     for (const gateRoot of gates) {
-      if (staleRoots.has(canonicalProjectRoot(gateRoot)) || !await pathExists(gateRoot)) {
-        const roots = staleGates.get(tool) ?? new Set<string>();
+      if (!staleRoots.has(canonicalProjectRoot(gateRoot))) continue;
+      const roots = staleGates.get(tool) ?? new Set<string>();
 
-        roots.add(gateRoot);
-        staleGates.set(tool, roots);
-      }
+      roots.add(gateRoot);
+      staleGates.set(tool, roots);
     }
   }
 

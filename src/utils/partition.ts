@@ -9,7 +9,7 @@ import { getUserHome, expandHome } from '@teamai/shared/home';
 import { readFileSafe, writeFileAtomic, errnoCode } from './fs.js';
 import { managedMcpWorkspaceId } from '../types.js';
 import type { JsonValue } from '@teamai/shared/json';
-import { completeWorktreeList, gitCommonDir, isLiveCheckout, isLiveProjectCheckout, resolveAnchors } from './git.js';
+import { completeWorktreeList, gitCommonDir, isLiveCheckout, isLiveProjectCheckout, registeredWorktreeRoots, resolveAnchors } from './git.js';
 
 /**
  * Per-project data partition identity (issue #374 P1).
@@ -519,12 +519,21 @@ export interface StaleWorkspace {
   readonly root: string | null;
 }
 
+/** Compare checkout roots by their native resolved spelling; Windows folds case. */
+function workspaceRootKey(root: string): string {
+  const resolved = path.resolve(root);
+
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 /**
  * The `<dataHome>/workspaces/<id>/` of every checkout that no longer exists:
  * its search index, managed-MCP record, hook records and resource cache belong
  * to a removed worktree (#808). A directory is stale when its `root` file names a
  * checkout that no longer shares this Git common directory or TeamAI identity.
- * The identity check retains inherited submodule clones. One without a `root` file (an older
+ * The identity check retains inherited submodule clones. A checkout Git still registers is kept while its
+ * directory is unavailable (a prunable worktree entry, or a `.git` marker that cannot be read): only a positively
+ * proven removed checkout is stale (#41). One without a `root` file (an older
  * teamai's, or one contribute, recall, viz, the MCP writers or the local agent
  * created before its checkout's first full pull) is stale only when
  * completeWorktreeList proves its checkout gone: no listed checkout has its
@@ -560,11 +569,24 @@ export async function staleWorkspaces(dataHome: string, currentRoot: string): Pr
   const listedIds = () => listed ??= completeWorktreeList(currentRoot, commonDir)
     .then((roots) => roots && new Set(roots.map(managedMcpWorkspaceId)));
 
+  let registered: Promise<Set<string> | null> | undefined;
+
+  const registeredRoots = () => registered ??= registeredWorktreeRoots(currentRoot)
+    .then((roots) => roots && new Set(roots.map(workspaceRootKey)));
+
   return (await Promise.all(candidates.map(async (dir): Promise<StaleWorkspace | null> => {
     const root = await readFileSafe(path.join(dir, WORKSPACE_ROOT_FILE));
 
-    if (root !== null) return await isLiveCheckout(root, commonDir)
-      || (identity && await isLiveProjectCheckout(root, identity)) ? null : { dir, root };
+    if (root !== null) {
+      if (await isLiveCheckout(root, commonDir)) return null;
+
+      if (identity && await isLiveProjectCheckout(root, identity)) return null;
+
+      // A registered worktree whose directory is unavailable is kept until Git no longer names it (#41).
+      const registeredSet = await registeredRoots();
+
+      return registeredSet === null || registeredSet.has(workspaceRootKey(root)) ? null : { dir, root };
+    }
 
     // The local agent may key its resources by a path git did not print.
     if (await fs.promises.lstat(path.join(dir, 'local-agent')).then(() => true, () => false)) return null;
