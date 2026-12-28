@@ -88,7 +88,8 @@ describe('TOOLS skillLoad', () => {
   /** Whether teamai installs the wildcard post-tool-use hook for this tool, the pass that sees its skill loads. */
   function hasWildcardPostToolUse(tool: ToolId): boolean {
     const paths = DEFAULT_TOOL_PATHS[tool];
-    const settingsDriven = 'settings' in paths || 'hooks' in paths;
+    // dsh-hooks.ts renders builtinHookDefs('dsh') into dsh's Claude-format bridge file.
+    const settingsDriven = tool === 'dsh' || 'settings' in paths || 'hooks' in paths;
     return installedBuiltinHookDefs(tool, settingsDriven)
       .some((def) => def.key === WILDCARD_POST_TOOL_USE && def.matcher === '*');
   }
