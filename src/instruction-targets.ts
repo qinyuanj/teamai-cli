@@ -309,12 +309,18 @@ export async function channelReadiness(
     }
 
     case 'dsh-session-start': {
-      const { inspectDshHookInstallation } = await import('./dsh-hooks.js');
-      const status = await inspectDshHookInstallation();
+      const { isDshHooksMounted, resolveDshHomePatchPath, resolveDshHookConfigPath } = await import('./dsh-hooks.js');
+      const configPath = resolveDshHookConfigPath();
+
+      const broken = [
+        ...await isDshHooksMounted(configPath) ? [] : [resolveDshHomePatchPath()],
+        ...await hooksInstalled(configPath, tool, context) ? [] : [configPath],
+      ];
 
       return {
-        ready: status.ready,
-        fix: status.fix,
+        ready: broken.length === 0,
+        fix: `${broken.join(' and ')} ${broken.length === 1 ? 'is' : 'are'} missing or out of date, so DeepSeek Harness sessions in this `
+          + `project get none of the team rules or instructions. ${rerun}`,
       };
     }
 
