@@ -550,13 +550,14 @@ describe('hook-handlers registry', () => {
     const handler = registry.find(
       (r) => r.event === 'session-start' && r.handler.name === 'pull',
     )!.handler;
+    const cwd = fs.realpathSync.native(os.tmpdir());
 
-    await handler.execute({ session_id: 's-pull', cwd: '/tmp/some-project' }, 'claude', null);
+    await handler.execute({ session_id: 's-pull', cwd }, 'claude', null);
 
-    expect(mockSeedProjectAgentRoot).toHaveBeenCalledWith('claude', '/tmp/some-project');
+    expect(mockSeedProjectAgentRoot).toHaveBeenCalledWith('claude', cwd);
     expect(mockPull).toHaveBeenCalledWith({ silent: true, sessionStart: true });
     expect(mockStashPackageHint).toHaveBeenCalledWith(
-      '/tmp/some-project',
+      cwd,
       's-pull',
       'before-hash',
     );
@@ -701,10 +702,11 @@ describe('hook-handlers registry', () => {
     const handler = registry.find(
       (r) => r.event === 'session-start' && r.handler.name === 'pull',
     )!.handler;
+    const workspace = fs.realpathSync.native(os.tmpdir());
 
-    await handler.execute({ workspace_roots: ['/tmp/cursor-project'] }, 'cursor', null);
+    await handler.execute({ workspace_roots: [workspace] }, 'cursor', null);
 
-    expect(mockSeedProjectAgentRoot).toHaveBeenCalledWith('cursor', '/tmp/cursor-project');
+    expect(mockSeedProjectAgentRoot).toHaveBeenCalledWith('cursor', workspace);
   });
 
   it('session-start pull prefers cwd over workspace_roots', async () => {
@@ -712,13 +714,26 @@ describe('hook-handlers registry', () => {
     const handler = registry.find(
       (r) => r.event === 'session-start' && r.handler.name === 'pull',
     )!.handler;
+    const cwd = fs.realpathSync.native(os.tmpdir());
 
     await handler.execute(
-      { cwd: '/from-cwd', workspace_roots: ['/from-roots'] },
+      { cwd, workspace_roots: [path.join(cwd, 'not-the-cwd')] },
       'claude', null,
     );
 
-    expect(mockSeedProjectAgentRoot).toHaveBeenCalledWith('claude', '/from-cwd');
+    expect(mockSeedProjectAgentRoot).toHaveBeenCalledWith('claude', cwd);
+  });
+
+  it('session-start pull does not seed a removed checkout\'s tool root', async () => {
+    const registry = buildHandlerRegistry();
+    const handler = registry.find(
+      (r) => r.event === 'session-start' && r.handler.name === 'pull',
+    )!.handler;
+    const missing = path.join(fs.realpathSync.native(os.tmpdir()), `teamai-removed-checkout-${process.pid}-${Date.now()}`);
+
+    await handler.execute({ session_id: 's-pull', cwd: missing }, 'claude', null);
+
+    expect(mockSeedProjectAgentRoot).not.toHaveBeenCalled();
   });
 
   it('session-start pull runs nothing where the project config cannot be read (#784)', async () => {

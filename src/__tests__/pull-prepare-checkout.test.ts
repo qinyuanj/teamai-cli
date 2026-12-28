@@ -169,4 +169,14 @@ describe('checkout preparation runs postDeploy (#1424)', () => {
 
     expect(postDeploys()).toBe(2);
   });
+
+  it('session-start: a checkout removed before the pass seeds no roots and reconciles no hooks', async () => {
+    vi.mocked(reconcileTeamHooksForConfig).mockClear();
+    await fse.remove(projectRoot);
+
+    await pull({ silent: true, sessionStart: true });
+
+    expect(reconcileTeamHooksForConfig).not.toHaveBeenCalled();
+    expect(fse.existsSync(projectRoot)).toBe(false);
+  });
 });
