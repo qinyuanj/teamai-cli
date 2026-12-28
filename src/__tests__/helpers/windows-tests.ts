@@ -8,6 +8,7 @@ export const WINDOWS_TESTS = [
   'src/__tests__/benchmark-check.test.ts',
   'src/__tests__/benchmark-table.test.ts',
   'src/__tests__/benchmark-trials.test.ts',
+  'src/__tests__/bridged-team-hooks-gate.test.ts',
   'src/__tests__/buddy-windows-cwd.test.ts',
   'src/__tests__/builtin-hooks.test.ts',
   'src/__tests__/cli-argv.test.ts',
