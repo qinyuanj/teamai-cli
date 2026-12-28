@@ -113,12 +113,12 @@ describe('removed-checkout hook cleanup in a shared HOME manifest (#41)', () => 
     expect(fs.existsSync(feature)).toBe(false);
     expect(fs.existsSync(project)).toBe(false);
     const stale = await staleWorkspaces(dataMain, main);
-    expect(stale.some(({ root }) => root !== null && path.resolve(root) === path.resolve(feature))).toBe(true);
+    expect(stale.some(({ root: staleRoot }) => staleRoot !== null && path.resolve(staleRoot) === path.resolve(feature))).toBe(true);
 
     await reconcile(main, dataMain);
 
     // The A worktree went through the staleRoots branch; B's own missing gate is not this project's to prune.
-    expect((await staleWorkspaces(dataMain, main)).some(({ root }) => root !== null && path.resolve(root) === path.resolve(feature))).toBe(true);
+    expect((await staleWorkspaces(dataMain, main)).some(({ root: staleRoot }) => staleRoot !== null && path.resolve(staleRoot) === path.resolve(feature))).toBe(true);
     const commands = hookCommands();
     const recorded = manifestCommands();
     expect(commands).toHaveLength(2);
