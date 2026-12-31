@@ -572,7 +572,7 @@ describe('background worker state machine fault injection', () => {
   function startLoop(
     workerId: string,
     runEvent: (e: Envelope) => Promise<'ok' | 'tainted' | void>,
-    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; deferTimeoutMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
+    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; deferTimeoutMs?: number; recoveryTimeoutMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
   ) {
     const p = runBgWorker({
       dir: extra.dir ?? dir,
@@ -580,6 +580,7 @@ describe('background worker state machine fault injection', () => {
       idleTimeoutMs: extra.idleTimeoutMs ?? 200,
       passTimeoutMs: extra.passTimeoutMs ?? 5_000,
       deferTimeoutMs: extra.deferTimeoutMs,
+      recoveryTimeoutMs: extra.recoveryTimeoutMs,
       pollMs: 10,
       sweepBaseDir: extra.sweepBaseDir,
       abandonedPendingTtlMs: extra.abandonedPendingTtlMs,
@@ -1064,6 +1065,153 @@ describe('background worker state machine fault injection', () => {
     expect(seen.filter((x) => x === 'healthy-d')).toHaveLength(1);
     expect(fs.readdirSync(inflightDir)).toEqual([]);
     expect(fs.readdirSync(pendingDir)).toEqual([]);
+  });
+
+  it('recovers a locked inflight orphan ahead of continuous pending load', async () => {
+    seedTicket(dir, 1, 'w-dead-load');
+    seedReady(dir, 1, 'w-dead-load', deadPid());
+    seedTicket(dir, 2, 'w-load');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    const tmpDir = path.join(dir, 'tmp');
+    const idOrphan = crypto.randomUUID();
+    const orphanFile = path.join(inflightDir, idOrphan + '.json');
+    fs.writeFileSync(orphanFile, JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: idOrphan, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'orphan-under-load', home: os.tmpdir(), submittedAt: Date.now(),
+    }));
+
+    let lockRename = true;
+    let unlockedAt = 0;
+    let recoveryAttemptsUnderLoad = 0;
+    const origRename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      const isOrphanRecovery = path.resolve(String(from)) === path.resolve(orphanFile) && path.resolve(path.dirname(String(to))) === path.resolve(pendingDir);
+
+      if (isOrphanRecovery && lockRename) {
+        throw Object.assign(new Error('orphan rename locked'), { code: 'EPERM' });
+      }
+
+      if (isOrphanRecovery && unlockedAt !== 0) {
+        expect(fs.readdirSync(pendingDir).length).toBeGreaterThan(0);
+        recoveryAttemptsUnderLoad += 1;
+      }
+
+      return origRename(from, to);
+    });
+
+    const seen: string[] = [];
+    void startLoop('w-load', async (envelope) => {
+      if (envelope.payload.startsWith('load-')) await new Promise((resolve) => setTimeout(resolve, 15));
+      seen.push(envelope.payload);
+    }, { idleTimeoutMs: 5_000 });
+
+    let produced = 0;
+    const releaseAt = Date.now() + 150;
+    const stopProducingAt = Date.now() + 3_000;
+    while (Date.now() < stopProducingAt) {
+      if (lockRename && Date.now() >= releaseAt) {
+        lockRename = false;
+        unlockedAt = Date.now();
+      }
+
+      if (unlockedAt !== 0 && recoveryAttemptsUnderLoad > 0) break;
+
+      const id = crypto.randomUUID();
+      const tmpFile = path.join(tmpDir, 'p-' + id + '.json');
+      fs.writeFileSync(tmpFile, JSON.stringify({
+        protocol: BG_WORKER_PROTOCOL, dispatchId: id, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'load-' + produced, home: os.tmpdir(), submittedAt: Date.now(),
+      }));
+      fs.renameSync(tmpFile, path.join(pendingDir, id + '.json'));
+      produced += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    lockRename = false;
+
+    expect(unlockedAt).toBeGreaterThan(0);
+    expect(produced).toBeGreaterThan(10);
+    expect(recoveryAttemptsUnderLoad).toBeGreaterThan(0);
+    await waitUntil(() => seen.includes('orphan-under-load') && seen.length === produced + 1, 15_000, 'all continuous-load envelopes plus the orphan run once');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(seen).toHaveLength(produced + 1);
+    expect(seen.filter((x) => x === 'orphan-under-load')).toHaveLength(1);
+    expect(fs.readdirSync(inflightDir)).toEqual([]);
+    expect(fs.readdirSync(pendingDir)).toEqual([]);
+  });
+
+  it('does not idle-exit while an inflight orphan recovery is cooling down with a 50ms idle timeout', async () => {
+    seedTicket(dir, 1, 'w-dead-idle');
+    seedReady(dir, 1, 'w-dead-idle', deadPid());
+    seedTicket(dir, 2, 'w-short-idle');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    const idOrphan = crypto.randomUUID();
+    const orphanFile = path.join(inflightDir, idOrphan + '.json');
+    fs.writeFileSync(orphanFile, JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: idOrphan, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'short-idle-orphan', home: os.tmpdir(), submittedAt: Date.now(),
+    }));
+
+    let lockRename = true;
+    const origRename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (lockRename && path.resolve(String(from)) === path.resolve(orphanFile) && path.resolve(path.dirname(String(to))) === path.resolve(pendingDir)) {
+        throw Object.assign(new Error('rename cooling down'), { code: 'EPERM' });
+      }
+
+      return origRename(from, to);
+    });
+
+    const seen: string[] = [];
+    void startLoop('w-short-idle', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 50 });
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(inspectLatestGeneration(dir)?.stop).toBeNull();
+    expect(fs.existsSync(orphanFile)).toBe(true);
+
+    lockRename = false;
+    await waitUntil(() => seen.includes('short-idle-orphan'), 2_000, 'orphan recovered after short-idle window once unlocked');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    expect(seen.filter((x) => x === 'short-idle-orphan')).toHaveLength(1);
+    expect(fs.readdirSync(inflightDir)).toEqual([]);
+    expect(fs.readdirSync(pendingDir)).toEqual([]);
+  });
+
+  it('terminates with an independent bounded timeout when an inflight orphan recovery never unlocks', async () => {
+    seedTicket(dir, 1, 'w-bounded-rec');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    const idOrphan = crypto.randomUUID();
+    const orphanFile = path.join(inflightDir, idOrphan + '.json');
+    fs.writeFileSync(orphanFile, JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: idOrphan, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'never-unlocked-orphan', home: os.tmpdir(), submittedAt: Date.now(),
+    }));
+
+    let lockRename = true;
+    const origRename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (lockRename && path.resolve(String(from)) === path.resolve(orphanFile) && path.resolve(path.dirname(String(to))) === path.resolve(pendingDir)) {
+        throw Object.assign(new Error('permanent orphan lock'), { code: 'EPERM' });
+      }
+
+      return origRename(from, to);
+    });
+
+    const seen: string[] = [];
+    const t0 = Date.now();
+    const loopPromise = startLoop('w-bounded-rec', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 30, recoveryTimeoutMs: 250 });
+    await loopPromise;
+
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(inspectLatestGeneration(dir)?.stop?.reason).toBe('pass-timeout');
+    expect(seen).toEqual([]);
+    expect(fs.existsSync(orphanFile)).toBe(true);
+
+    lockRename = false;
+    seedTicket(dir, 2, 'w-rec-next');
+    void startLoop('w-rec-next', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 5_000 });
+    await waitUntil(() => seen.includes('never-unlocked-orphan'), 4_000, 'successor recovers handed-off orphan once');
+    expect(seen.filter((x) => x === 'never-unlocked-orphan')).toHaveLength(1);
   });
 
   it('never loses an envelope submitted around the idle-exit boundary', async () => {

@@ -25,6 +25,8 @@ const STARTER_TIMEOUT_DEFAULT_MS = 8_000;
 const DEAD_STARTER_GRACE_MS = 300;
 const TMP_TTL_MS = 60_000;
 const ABANDONED_PENDING_TTL_MS = 10 * 60 * 1_000;
+const INFLIGHT_RECOVERY_INTERVAL_MS = 50;
+const INFLIGHT_RECOVERY_TIMEOUT_DEFAULT_MS = 30_000;
 const POLL_DEFAULT_MS = 20;
 const WITHDRAW_RETRIES = 3;
 const WITHDRAW_RETRY_DELAY_MS = 15;
@@ -116,6 +118,7 @@ export interface BgWorkerRunRequest {
   readonly idleTimeoutMs?: number;
   readonly passTimeoutMs?: number;
   readonly deferTimeoutMs?: number;
+  readonly recoveryTimeoutMs?: number;
   readonly pollMs?: number;
   readonly tmpTtlMs?: number;
   readonly abandonedPendingTtlMs?: number;
@@ -809,34 +812,23 @@ function discardInvalidEnvelope(file: string): ClaimOutcome {
   return { kind: 'skip' };
 }
 
-function recoverInflightPass(
-  p: Layout,
-  skip: ReadonlyMap<string, DeferredCommit>,
-  retryAfter: Map<string, number>,
-  now: number,
-  cooldownMs: number,
-): number {
-  let moved = 0;
+function recoverInflightPass(p: Layout, skip: ReadonlyMap<string, DeferredCommit>): Set<string> {
+  const remaining = new Set<string>();
 
   for (const name of listEntries(p.inflight)) {
-    if (skip.has(name) || (retryAfter.get(name) ?? 0) > now) continue;
+    if (skip.has(name)) continue;
 
     try {
       fs.renameSync(path.join(p.inflight, name), path.join(p.pending, name));
-      retryAfter.delete(name);
-      moved++;
     } catch (error) {
-      if (errorCode(error) === 'ENOENT') {
-        retryAfter.delete(name);
-        continue;
-      }
+      if (errorCode(error) === 'ENOENT') continue;
 
       log.debug(`hook-bg-worker: inflight recovery deferred (${errorCode(error) ?? messageOf(error)}) for ${name}`);
-      retryAfter.set(name, now + cooldownMs);
+      remaining.add(name);
     }
   }
 
-  return moved;
+  return remaining;
 }
 
 async function runPassWithWatchdog(
@@ -911,6 +903,7 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
   const idleTimeoutMs = request.idleTimeoutMs ?? IDLE_TIMEOUT_DEFAULT_MS;
   const passTimeoutMs = request.passTimeoutMs ?? BG_WORKER_PASS_TIMEOUT_MS;
   const deferTimeoutMs = request.deferTimeoutMs ?? passTimeoutMs;
+  const recoveryTimeoutMs = request.recoveryTimeoutMs ?? INFLIGHT_RECOVERY_TIMEOUT_DEFAULT_MS;
   const pollMs = request.pollMs ?? POLL_DEFAULT_MS;
   const tmpTtlMs = request.tmpTtlMs ?? TMP_TTL_MS;
   const abandonedPendingTtlMs = request.abandonedPendingTtlMs ?? ABANDONED_PENDING_TTL_MS;
@@ -937,10 +930,11 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
   }
 
   const deferred = new Map<string, DeferredCommit>();
-  const inflightRetryAfter = new Map<string, number>();
 
   if (!isActiveOwner(p, generation, request.workerId)) return;
-  recoverInflightPass(p, deferred, inflightRetryAfter, Date.now(), 100);
+  let unrecoveredInflight = recoverInflightPass(p, deferred);
+  let nextRecoveryAttemptAt = Date.now() + INFLIGHT_RECOVERY_INTERVAL_MS;
+  let firstUnrecoveredAt: number | null = unrecoveredInflight.size > 0 ? Date.now() : null;
   const bootNow = Date.now();
   sweepPriorGenerations(p, generation);
   sweepTmp(p.tmp, bootNow, tmpTtlMs);
@@ -1013,7 +1007,6 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
           if (passOutcome === 'ok') {
             deferred.delete(dueName);
             retryAfter.delete(dueName);
-            inflightRetryAfter.delete(dueName);
 
             continue;
           }
@@ -1033,7 +1026,26 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
         }
       }
 
-      const nextName = oldestPendingEntry(p, retryAfter, now);
+      if (unrecoveredInflight.size > 0) {
+        const recoveryNow = Date.now();
+
+        if (firstUnrecoveredAt === null) firstUnrecoveredAt = recoveryNow;
+
+        if (recoveryNow - firstUnrecoveredAt >= recoveryTimeoutMs) {
+          writeStopMarker(p, generation, request.workerId, 'pass-timeout');
+
+          return;
+        }
+
+        if (recoveryNow >= nextRecoveryAttemptAt) {
+          unrecoveredInflight = recoverInflightPass(p, deferred);
+          nextRecoveryAttemptAt = Date.now() + INFLIGHT_RECOVERY_INTERVAL_MS;
+
+          if (unrecoveredInflight.size === 0) firstUnrecoveredAt = null;
+        }
+      }
+
+      const nextName = oldestPendingEntry(p, retryAfter, Date.now());
 
       if (nextName !== null) {
         const claim = claimOnePending(p, generation, request.workerId, nextName);
@@ -1071,18 +1083,14 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
         continue;
       }
 
-      if (recoverInflightPass(p, deferred, inflightRetryAfter, now, 100) > 0) continue;
-
       if (now - lastMaintenance >= 30_000) {
         lastMaintenance = now;
         sweepExpiredFiles(p.pending, now, abandonedPendingTtlMs);
 
         for (const name of retryAfter.keys()) if (!fs.existsSync(path.join(p.pending, name))) retryAfter.delete(name);
-
-        for (const name of inflightRetryAfter.keys()) if (!fs.existsSync(path.join(p.inflight, name))) inflightRetryAfter.delete(name);
       }
 
-      if (deferred.size === 0 && Date.now() - lastActivity >= idleTimeoutMs) {
+      if (deferred.size === 0 && unrecoveredInflight.size === 0 && Date.now() - lastActivity >= idleTimeoutMs) {
         writeStopMarker(p, generation, request.workerId, 'idle');
 
         // Stop immediately without touching pending/ again; racing submitters elect the next generation.
