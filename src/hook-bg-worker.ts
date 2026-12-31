@@ -987,6 +987,26 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
       }
 
       const now = Date.now();
+
+      if (unrecoveredInflight.size > 0) {
+        const recoveryNow = Date.now();
+
+        if (firstUnrecoveredAt === null) firstUnrecoveredAt = recoveryNow;
+
+        if (recoveryNow >= nextRecoveryAttemptAt || recoveryNow - firstUnrecoveredAt >= recoveryTimeoutMs) {
+          unrecoveredInflight = recoverInflightPass(p, deferred);
+          nextRecoveryAttemptAt = Date.now() + INFLIGHT_RECOVERY_INTERVAL_MS;
+
+          if (unrecoveredInflight.size === 0) {
+            firstUnrecoveredAt = null;
+          } else if (Date.now() - firstUnrecoveredAt >= recoveryTimeoutMs) {
+            writeStopMarker(p, generation, request.workerId, 'pass-timeout');
+
+            return;
+          }
+        }
+      }
+
       let dueName: string | undefined;
 
       for (const [name, entry] of deferred) {
@@ -1023,25 +1043,6 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
           entry.delayMs = Math.min(200, entry.delayMs * 2);
 
           continue;
-        }
-      }
-
-      if (unrecoveredInflight.size > 0) {
-        const recoveryNow = Date.now();
-
-        if (firstUnrecoveredAt === null) firstUnrecoveredAt = recoveryNow;
-
-        if (recoveryNow - firstUnrecoveredAt >= recoveryTimeoutMs) {
-          writeStopMarker(p, generation, request.workerId, 'pass-timeout');
-
-          return;
-        }
-
-        if (recoveryNow >= nextRecoveryAttemptAt) {
-          unrecoveredInflight = recoverInflightPass(p, deferred);
-          nextRecoveryAttemptAt = Date.now() + INFLIGHT_RECOVERY_INTERVAL_MS;
-
-          if (unrecoveredInflight.size === 0) firstUnrecoveredAt = null;
         }
       }
 

@@ -1214,6 +1214,52 @@ describe('background worker state machine fault injection', () => {
     expect(seen.filter((x) => x === 'never-unlocked-orphan')).toHaveLength(1);
   });
 
+  it('makes a final recovery attempt past the recovery deadline before exiting when an orphan unlocks during another pass', async () => {
+    seedTicket(dir, 1, 'w-budget-deadline');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    const tmpDir = path.join(dir, 'tmp');
+    const idOrphan = crypto.randomUUID();
+    const idB = crypto.randomUUID();
+    const orphanFile = path.join(inflightDir, idOrphan + '.json');
+    fs.writeFileSync(orphanFile, JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: idOrphan, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'orphan-late-unlock', home: os.tmpdir(), submittedAt: Date.now(),
+    }));
+    const bTmp = path.join(tmpDir, 'b-' + idB + '.json');
+    fs.writeFileSync(bTmp, JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: idB, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'B-runs-100ms', home: os.tmpdir(), submittedAt: Date.now(),
+    }));
+    fs.renameSync(bTmp, path.join(pendingDir, idB + '.json'));
+
+    let lockRename = true;
+    const origRename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (lockRename && path.resolve(String(from)) === path.resolve(orphanFile) && path.resolve(path.dirname(String(to))) === path.resolve(pendingDir)) {
+        throw Object.assign(new Error('orphan locked at startup'), { code: 'EPERM' });
+      }
+
+      return origRename(from, to);
+    });
+
+    const seen: string[] = [];
+    const loopPromise = startLoop('w-budget-deadline', async (envelope) => {
+      if (envelope.payload === 'B-runs-100ms') {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        lockRename = false;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      seen.push(envelope.payload);
+    }, { idleTimeoutMs: 200, recoveryTimeoutMs: 50 });
+
+    await loopPromise;
+
+    expect(inspectLatestGeneration(dir)?.stop?.reason).toBe('idle');
+    expect(seen).toEqual(['B-runs-100ms', 'orphan-late-unlock']);
+    expect(seen.filter((x) => x === 'orphan-late-unlock')).toHaveLength(1);
+    expect(fs.readdirSync(inflightDir)).toEqual([]);
+    expect(fs.readdirSync(pendingDir)).toEqual([]);
+  });
+
   it('never loses an envelope submitted around the idle-exit boundary', async () => {
     const seen: string[] = [];
     const { spawnWorker, started } = spawnerFor(async (env) => {
