@@ -48,10 +48,9 @@ TeamAI 在 Windows 上为它启动的每个 Git 进程启用 `core.longpaths`—
 在 Windows 上，Codex 和 Pi 的 `PostToolUse` 钩子会把后台任务交给一个常驻的独立 teamai worker 进程处理，
 而不是每次调用都新起一个 Node 进程。前台任务以及钩子输出给 Agent 的内容不变。
 
-每个 worker 只服务于一个用户、teamai 安装、团队作用域、工具、会话和工作目录的组合。它不会把工作目录切到项目或 worktree
-目录，因此空闲的 worker 不会阻止 `git worktree remove`。空闲几秒没有新任务时它会自行退出（默认约 4 秒，可用
-`TEAMAI_BG_WORKER_IDLE_MS` 调整），下一次工具调用会再启动新的 worker。如果 worker 启动失败或未能及时接手某个事件，
-该事件会回退到原来的一次性后台进程执行。
+每个 worker 只服务于一个用户、teamai 安装、团队作用域、工具、会话和工作目录的组合。空闲时它会把工作目录保持在系统临时目录而非项目检出目录，
+因此空闲的 worker 不会阻止 `git worktree remove`。空闲几秒没有新任务时它会自行退出，下一次工具调用会再启动新的 worker。
+如果 worker 启动失败或未能及时接手某个事件，该事件会回退到原来的一次性后台进程执行。
 
 ## 钩子仍不触发
 

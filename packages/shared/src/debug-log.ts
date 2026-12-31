@@ -103,6 +103,13 @@ export function writeToFile(level: 'DEBUG' | 'WARN' | 'ERROR', msg: string): voi
   }
 }
 
+/** Re-resolve debug.log against the current user home in a worker switching homes per event. */
+export function resetDebugLogTarget(): void {
+  _logFilePath = null;
+  _dirEnsured = false;
+  _dirExistedAtStart = fs.existsSync(path.dirname(defaultLogFilePath()));
+}
+
 // ─── Test helpers (not exported in production API) ──────
 
 /** Override the log file path (for testing only). */

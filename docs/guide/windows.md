@@ -54,12 +54,12 @@ starting a fresh Node process for every call. Foreground work and anything the
 hook prints to the agent are unchanged.
 
 Each worker belongs to one user, teamai installation, team scope, tool,
-session and working directory. It never changes into a project or worktree
-directory, so an idle worker does not block `git worktree remove`. It exits
-on its own after a few seconds with no work (about 4 seconds by default; set
-`TEAMAI_BG_WORKER_IDLE_MS` to change it) and the next tool call starts a new
-one. If a worker cannot start or does not pick up an event in time, that event
-runs through the ordinary one-shot background process instead.
+session and working directory. While idle, it keeps its working directory in
+the system temp folder rather than a project checkout, so it does not block
+`git worktree remove`. It exits on its own after a few seconds with no work
+and the next tool call starts a new one. If a worker cannot start or does not
+pick up an event in time, that event falls back to the ordinary one-shot
+background process.
 
 ## If hooks still do not fire
 

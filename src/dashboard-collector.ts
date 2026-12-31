@@ -2520,6 +2520,12 @@ export async function recordedHookCwd(hookData: HookStdin, tool: string): Promis
 
 const recordedWorkspaces = new Map<string, Promise<string | undefined>>();
 
+/** Drop process-lifetime recorded scope caches before a fresh pass in a reused background worker. */
+export function clearRecordedScopeCaches(): void {
+  recordedScopes.clear();
+  recordedWorkspaces.clear();
+}
+
 /**
  * The workspace the session recorded, when one is still there: the answer for a
  * host that sends a directory that holds no teamai scope (#1516). Read once per

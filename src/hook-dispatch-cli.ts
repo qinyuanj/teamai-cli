@@ -21,7 +21,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { resolveCliEntry } from './builtin-hooks.js';
+import { z } from 'zod';
 import { captureTail } from '@teamai/shared/exec';
+import { signalChild } from '@teamai/shared/process-group';
 import { createDispatcher, HookStdinSchema, stdinString, type Dispatcher, type HookStdin } from './hook-dispatch.js';
 import { buildHandlerRegistry, filterHandlersForConfig } from './hook-handlers.js';
 import { resolveHookCwd } from './utils/hook-cwd.js';
@@ -37,7 +39,17 @@ import { channelsOf, toolOf } from './tool-registry.js';
 import { handOffHookStdin, readStdin, takeHandedOffHookStdin } from './utils/hook-stdin.js';
 import { isSelfMode, type LocalConfig } from './types.js';
 import { memberHome, usesInstallHome, withProcessHome } from '@teamai/shared/home';
-import { computeBgWorkerDir, readBgWorkerIdleTimeoutMs, runBgWorker, scopeIdentityOf, submitBackgroundToWorker, type BgWorkerEnvelope } from './hook-bg-worker.js';
+import {
+  BG_WORKER_ACK_TIMEOUT_MS,
+  BG_WORKER_PASS_TIMEOUT_MS,
+  computeBgWorkerDir,
+  readBgWorkerIdleTimeoutMs,
+  runBgWorker,
+  scopeIdentityOf,
+  submitBackgroundToWorker,
+  type BgWorkerEnvelope,
+  type BgWorkerTerminateReason,
+} from './hook-bg-worker.js';
 import { findGitBashWindows } from './bundled-runtime.js';
 
 export { claudeHookRunsInAnotherHost };
@@ -48,12 +60,18 @@ export { claudeHookRunsInAnotherHost };
  * the WMI escape first (see trySpawnDetachedViaWmi) and falls back to the plain
  * detached spawn; the returned promise settles the launch.
  */
+// Sliced inside index.ts's 7s foreground hard-exit cap, leaving room for CLI boot, foreground work, and stdout flush.
+const BG_SCHEDULE_BUDGET_MS = 5_400;
+const BG_WORKER_WMI_SPAWN_CAP_MS = 2_500;
+const WORKER_WATCHDOG_MARGIN_MS = 15_000;
+
 async function spawnBackground(
   event: string,
   tool: string,
   matcher: string,
   raw: string,
   cwd?: string,
+  options: { wmiTimeoutMs?: number } = {},
 ): Promise<void> {
   const args = [resolveCliEntry() ?? '', 'hook-dispatch', event, '--tool', tool, '--bg-only'];
 
@@ -61,7 +79,7 @@ async function spawnBackground(
     args.push('--matcher', matcher);
   }
 
-  if (await trySpawnDetachedViaWmi(process.execPath, args, { cwd, stdin: raw })) return;
+  if (await trySpawnDetachedViaWmi(process.execPath, args, { cwd, stdin: raw, timeoutMs: options.wmiTimeoutMs })) return;
   await spawnPlainDetached(process.execPath, args, raw, cwd);
 }
 
@@ -75,11 +93,17 @@ function canUseWindowsBgWorker(event: string, tool: string, matcher: string): bo
     && !process.env[EPHEMERAL_CONFIG_ENV];
 }
 
-function workerDirFor(tool: string, stdin: HookStdin, localConfig: LocalConfig | null, cwd: string | undefined): string | null {
-  const sessionId = stdinString(stdin, 'session_id');
+/** Stable session identifier supplied directly by the host payload (never a synthetic PID fallback). */
+function trustedHostSessionId(stdin: HookStdin): string | undefined {
+  return stdinString(stdin, 'session_id')
+    ?? stdinString(stdin, 'sessionId')
+    ?? stdinString(stdin, 'conversation_id');
+}
+
+function workerDirFor(tool: string, hostSessionId: string | undefined, localConfig: LocalConfig | null, cwd: string | undefined): string | null {
   const entry = resolveCliEntry();
 
-  if (!sessionId || !cwd || !entry) return null;
+  if (!hostSessionId || !cwd || !entry) return null;
 
   try {
     const realEntry = fs.realpathSync.native(entry);
@@ -88,7 +112,7 @@ function workerDirFor(tool: string, stdin: HookStdin, localConfig: LocalConfig |
     return computeBgWorkerDir({
       scopeKey: scopeIdentityOf(localConfig),
       tool,
-      sessionId,
+      sessionId: hostSessionId,
       cwd,
       home: memberHome(),
       installKey: realEntry + ':' + String(stat.size) + ':' + String(Math.trunc(stat.mtimeMs)),
@@ -98,10 +122,16 @@ function workerDirFor(tool: string, stdin: HookStdin, localConfig: LocalConfig |
   }
 }
 
-async function spawnBgWorkerProcess(event: string, tool: string, dir: string, workerId: string): Promise<boolean> {
+async function spawnBgWorkerProcess(
+  event: string,
+  tool: string,
+  dir: string,
+  workerId: string,
+  timeoutMs: number,
+): Promise<boolean> {
   const args = [resolveCliEntry() ?? '', 'hook-dispatch', event, '--tool', tool, '--bg-worker', dir, '--bg-worker-id', workerId];
 
-  if (await trySpawnDetachedViaWmi(process.execPath, args, { cwd: os.tmpdir() })) return true;
+  if (await trySpawnDetachedViaWmi(process.execPath, args, { cwd: os.tmpdir(), timeoutMs })) return true;
 
   return spawnPlainDetached(process.execPath, args, '', os.tmpdir());
 }
@@ -112,47 +142,87 @@ async function scheduleBackground(
   matcher: string,
   payload: string,
   cwd: string | undefined,
-  stdin: HookStdin,
+  hostSessionId: string | undefined,
   localConfig: LocalConfig | null,
 ): Promise<void> {
+  const scheduleDeadline = Date.now() + BG_SCHEDULE_BUDGET_MS;
+
   if (canUseWindowsBgWorker(event, tool, matcher)) {
-    const dir = workerDirFor(tool, stdin, localConfig, cwd);
+    const dir = workerDirFor(tool, hostSessionId, localConfig, cwd);
 
     if (dir) {
-      try {
-        const outcome = await submitBackgroundToWorker(
-          { dir, event, tool, matcher, payload, home: memberHome() },
-          { spawnWorker: (workerId) => spawnBgWorkerProcess(event, tool, dir, workerId) },
-        );
+      const ackTimeoutMs = Math.min(BG_WORKER_ACK_TIMEOUT_MS, Math.max(100, scheduleDeadline - Date.now()));
 
-        if (outcome === 'worker') return;
-      } catch (error) {
-        log.debug(`hook-dispatch: background worker submission failed, using single-shot: ${error instanceof Error ? error.message : String(error)}`);
+      const outcome = await submitBackgroundToWorker(
+        { dir, event, tool, matcher, payload, home: memberHome() },
+        {
+          ackTimeoutMs,
+          spawnWorker: (workerId, remainingMs) => spawnBgWorkerProcess(
+            event,
+            tool,
+            dir,
+            workerId,
+            Math.min(BG_WORKER_WMI_SPAWN_CAP_MS, Math.max(0, remainingMs)),
+          ),
+        },
+      );
+
+      if (outcome === 'worker') return;
+
+      if (outcome === 'unknown') {
+        log.debug('hook-dispatch: background worker ownership ambiguous after publish; skipping single-shot fallback to avoid duplicate delivery');
+
+        return;
       }
     }
   }
 
-  await spawnBackground(event, tool, matcher, payload, cwd);
+  const remainingFallbackMs = Math.max(0, scheduleDeadline - Date.now());
+  await spawnBackground(event, tool, matcher, payload, cwd, { wmiTimeoutMs: remainingFallbackMs });
 }
 
-async function runWorkerEvent(envelope: BgWorkerEnvelope): Promise<void> {
-  const { clearAnchorsCache } = await import('./utils/git.js');
+function defaultWorkerPassTimeoutMs(event: string, matcher: string): number {
+  const maxHandlerMs = buildHandlerRegistry()
+    .filter((reg) => reg.event === event && reg.matcher === matcher && reg.background === true)
+    .reduce((max, reg) => Math.max(max, reg.timeoutMs ?? 0), 0);
+
+  return Math.max(BG_WORKER_PASS_TIMEOUT_MS, maxHandlerMs + WORKER_WATCHDOG_MARGIN_MS);
+}
+
+async function runWorkerEvent(envelope: BgWorkerEnvelope): Promise<'ok' | 'tainted'> {
+  const [{ clearGitWorkerCaches }, { clearRecordedScopeCaches }, { resetToolInstancesForTests }, { resetDebugLogTarget }] = await Promise.all([
+    import('./utils/git.js'),
+    import('./dashboard-collector.js'),
+    import('./tool-instances.js'),
+    import('@teamai/shared/debug-log'),
+  ]);
+
+  let hadHandlerTimeout = false;
 
   try {
     await withProcessHome(envelope.home, async () => {
-      clearAnchorsCache();
+      resetDebugLogTarget();
+      clearGitWorkerCaches();
+      clearRecordedScopeCaches();
+      resetToolInstancesForTests();
       handOffHookStdin(envelope.payload);
-      await runHookDispatch(envelope.event, envelope.tool, envelope.matcher, { bgOnly: true });
+      const outcome = await runHookDispatch(envelope.event, envelope.tool, envelope.matcher, { bgOnly: true });
+      hadHandlerTimeout = outcome.hadHandlerTimeout;
     });
   } finally {
+    resetDebugLogTarget();
     takeHandedOffHookStdin();
 
-    try {
-      process.chdir(os.tmpdir());
-    } catch {
-      // The temp dir is always present, and an idle worker never pins a worktree cwd.
+    if (!hadHandlerTimeout) {
+      try {
+        process.chdir(os.tmpdir());
+      } catch {
+        // Keep idle cwd out of project checkouts.
+      }
     }
   }
+
+  return hadHandlerTimeout ? 'tainted' : 'ok';
 }
 
 /** Hidden child (a separate process group on POSIX), awaiting the STDIN flush before exit. */
@@ -287,14 +357,16 @@ const STALE_PAYLOAD_AGE_MS = 10 * 60 * 1000;
 export async function trySpawnDetachedViaWmi(
   command: string,
   args: string[],
-  options: { cwd?: string; stdin?: string; platform?: NodeJS.Platform } = {},
+  options: { cwd?: string; stdin?: string; platform?: NodeJS.Platform; timeoutMs?: number } = {},
 ): Promise<boolean> {
   // The platform is injectable for the same reason resolveCliPath's is: CI runs
   // ubuntu and macos only, so a hardcoded check would leave this entire path —
   // quoting, script assembly, refusal handling — untested everywhere.
-  const { cwd, stdin, platform = process.platform } = options;
+  const { cwd, stdin, platform = process.platform, timeoutMs } = options;
 
   if (platform !== 'win32') return false;
+
+  if (timeoutMs !== undefined && timeoutMs <= 0) return false;
   // No STDIN (a caller that only needs the escape, not a payload hand-off).
   let payloadFile: string | undefined;
 
@@ -346,21 +418,54 @@ export async function trySpawnDetachedViaWmi(
     ),
   ];
 
+  const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
   let lastDetail = 'no attempt made';
+  let timedOut = false;
 
   for (const script of attempts) {
-    const { code, tail } = await runPowerShell(script);
+    const remaining = deadline !== undefined ? deadline - Date.now() : undefined;
 
-    if (code === 0) return true;
-    lastDetail = `exit ${code}${tail ? `: ${tail}` : ''}`;
+    if (remaining !== undefined && remaining <= 0) {
+      timedOut = true;
+      lastDetail = 'timed out';
+      break;
+    }
+
+    const result = await runPowerShell(script, remaining);
+
+    if (result.code === 0) return true;
+    timedOut = result.timedOut;
+    lastDetail = result.timedOut ? 'timed out' : `exit ${result.code}${result.tail ? `: ${result.tail}` : ''}`;
 
     // Exit 3 is the provider refusing the call: the other spelling would be
-    // refused the same way. Any other failure is the script's own — exactly
-    // what the second spelling exists to work around.
-    if (code === 3) break;
+    // refused the same way. Timeout also stops retrying so we stay inside the foreground budget.
+    if (result.code === 3 || result.timedOut) break;
   }
 
-  if (payloadFile) fs.rmSync(payloadFile, { force: true });
+  if (payloadFile) {
+    if (timedOut) {
+      // Atomic unlink decides whether a WMI child already claimed the payload before timeout.
+      try {
+        fs.unlinkSync(payloadFile);
+      } catch (error) {
+        const parsedCode = z.object({ code: z.string() }).safeParse(error);
+        const code = parsedCode.success ? parsedCode.data.code : undefined;
+
+        if (code === 'ENOENT') {
+          log.debug(`hook-dispatch: WMI spawn timed out after child claimed ${payloadFile}; skipping plain fallback`);
+
+          return true;
+        }
+
+        log.debug(`hook-dispatch: WMI spawn timed out and ${payloadFile} could not be withdrawn (${code ?? 'error'}); skipping plain fallback`);
+
+        return true;
+      }
+    } else {
+      fs.rmSync(payloadFile, { force: true });
+    }
+  }
+
   // Loud on purpose: a silent fallback here is exactly how the bug this path
   // exists for looked in the field (work never ran, nothing was logged).
   log.debug(`hook-dispatch: WMI escape unavailable (${lastDetail}) with cwd=${workingDir} - falling back to the plain detached spawn`);
@@ -369,7 +474,7 @@ export async function trySpawnDetachedViaWmi(
 }
 
 /** Run one PowerShell attempt; `code` is its exit status, `tail` its last output. */
-async function runPowerShell(script: string): Promise<{ code: number | null; tail: string }> {
+async function runPowerShell(script: string, timeoutMs?: number): Promise<{ code: number | null; tail: string; timedOut: boolean }> {
   // NOT detached: measured, a detached helper gets a 0 ReturnValue from the
   // provider while the process it claims to have created never runs at all.
   // `windowsHide` (CREATE_NO_WINDOW) is what keeps this helper invisible.
@@ -382,10 +487,29 @@ async function runPowerShell(script: string): Promise<{ code: number | null; tai
   const readTail = captureTail(ps, TAIL_CHARS);
 
   return new Promise((resolve) => {
-    ps.on('error', (e) => resolve({ code: null, tail: e.message }));
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+
+    const finish = (result: { code: number | null; tail: string; timedOut: boolean }) => {
+      if (settled) return;
+      settled = true;
+
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        signalChild(ps);
+        finish({ code: null, tail: readTail(), timedOut: true });
+      }, timeoutMs);
+      timer.unref();
+    }
+
+    ps.on('error', (e) => finish({ code: null, tail: e.message, timedOut: false }));
     // 'close', not 'exit': the last output chunks can arrive after the process
     // is gone, and this tail is what the log line reports.
-    ps.on('close', (code) => resolve({ code, tail: readTail() }));
+    ps.on('close', (code) => finish({ code, tail: readTail(), timedOut: false }));
   });
 }
 
@@ -407,15 +531,27 @@ function quoteWindowsArg(arg: string): string {
  * spawn path has no STDIN pipe, so the parent hands the payload over as a temp
  * file; a dispatch that never reaches this read removes it on its own exit.
  */
-function readStdinFile(file: string): string {
+function readStdinFile(file: string): string | null {
+  let raw: string;
+
   try {
-    return readRegularFileSync(file, 'utf8');
+    raw = readRegularFileSync(file, 'utf8');
   } catch (e) {
     log.debug(`hook-dispatch: could not read STDIN file ${file}: ${e instanceof Error ? e.message : String(e)}`);
-
-    return '';
-  } finally {
     removeStdinFile(file);
+
+    return null;
+  }
+
+  try {
+    // Atomic unlink claims single-shot ownership against a parent withdrawing on WMI timeout.
+    fs.unlinkSync(file);
+
+    return raw;
+  } catch (e) {
+    log.debug(`hook-dispatch: could not claim STDIN file ${file}: ${e instanceof Error ? e.message : String(e)}`);
+
+    return null;
   }
 }
 
@@ -531,20 +667,32 @@ async function runDispatch(
   stdin: HookStdin,
   tool: string,
   mode: 'foreground' | 'background',
-): Promise<string | null> {
+): Promise<{ output: string | null; hadHandlerTimeout: boolean }> {
   const result = await dispatcher.dispatch(event, matcher, stdin, tool, mode);
 
   for (const err of result.errors) {
     log.debug(`hook-dispatch: handler "${err.handlerName}" failed: ${err.error.message}`);
   }
 
-  return result.output;
+  return {
+    output: result.output,
+    hadHandlerTimeout: result.errors.some((err) => err.timedOut === true),
+  };
 }
 
 export { deriveDispatchSessionId };
 
 /** The internal switches a detached child or its parent passes to a dispatch. */
-type HookDispatchOptions = { bgOnly?: boolean; bgWorker?: string; bgWorkerId?: string; copilotGlobal?: string; stdinFile?: string; hookArgs?: string[] };
+type HookDispatchOptions = {
+  bgOnly?: boolean;
+  bgWorker?: string;
+  bgWorkerId?: string;
+  workerPassTimeoutMs?: number;
+  onWorkerTerminate?: (reason: BgWorkerTerminateReason) => void;
+  copilotGlobal?: string;
+  stdinFile?: string;
+  hookArgs?: string[];
+};
 
 /**
  * Main CLI handler for hook-dispatch.
@@ -603,11 +751,12 @@ async function runHookDispatch(
   tool: string,
   matcher: string,
   options: HookDispatchOptions,
-): Promise<void> {
+): Promise<{ hadHandlerTimeout: boolean }> {
+  const clean = { hadHandlerTimeout: false };
   // A session teamai launched for itself, a judge or an AI call, is not the member's: only a workflow step's runs hooks.
   const launcher = launchedBy(process.env);
 
-  if (launcher && launcher !== 'workflow') return;
+  if (launcher && launcher !== 'workflow') return clean;
   const { bgOnly = false, bgWorker, bgWorkerId, stdinFile } = options;
   setStderrOnly(true);
 
@@ -618,7 +767,7 @@ async function runHookDispatch(
   if (claudeHookRunsInAnotherHost(tool, process.env, false, undefined, event)) {
     log.debug('hook-dispatch: skipping claude hooks because Cursor, Copilot, or Grok has its own teamai hooks');
 
-    return;
+    return clean;
   }
 
   // A git hook (see git-hook.ts) prints nothing, and runs with the business
@@ -633,25 +782,37 @@ async function runHookDispatch(
   try {
     if (bgWorker && bgWorkerId) {
       await runBgWorker(
-        { dir: bgWorker, workerId: bgWorkerId, idleTimeoutMs: readBgWorkerIdleTimeoutMs(process.env) },
-        { runEvent: runWorkerEvent },
+        {
+          dir: bgWorker,
+          workerId: bgWorkerId,
+          idleTimeoutMs: readBgWorkerIdleTimeoutMs(process.env),
+          passTimeoutMs: options.workerPassTimeoutMs ?? defaultWorkerPassTimeoutMs(event, matcher),
+        },
+        {
+          runEvent: runWorkerEvent,
+          onTerminate: options.onWorkerTerminate ?? (() => process.exit(0)),
+        },
       );
 
-      return;
+      return clean;
     }
 
     // Git sends no payload: its arguments and the checkout it runs in are the
     // payload. The detached child gets them back through the STDIN file.
-    const raw = stdinFile ? readStdinFile(stdinFile)
+    const loadedRaw = stdinFile ? readStdinFile(stdinFile)
       : fromGit ? JSON.stringify({ cwd: process.cwd(), git_args: options.hookArgs ?? [] })
         : takeHandedOffHookStdin() ?? await readStdin();
+
+    // A detached --bg-only child whose stdinFile was already withdrawn by its parent on WMI timeout must not dispatch.
+    if (bgOnly && loadedRaw === null) return clean;
+    const raw = loadedRaw ?? '';
 
     const parsed = parseStdin(raw, event);
     // Antigravity CLI speaks its own hook payload; the detached child gets it already translated.
     const agy = tool === 'agy' && !stdinFile ? await import('./agy-hook-io.js') : undefined;
     const stdin = agy ? agy.agyHookPayload(event, parsed) : parsed;
 
-    if (stdin === null) return;
+    if (stdin === null) return clean;
     // What the team's hooks read, before the dispatcher adds its own keys.
     const teamPayload = agy ? JSON.stringify(stdin) : raw;
 
@@ -716,7 +877,7 @@ async function runHookDispatch(
       if (problem !== null) {
         log.persist(`git hook: Nothing was synced: ${describeUnreadableConfig(problem)}`);
 
-        return;
+        return clean;
       }
     }
 
@@ -739,17 +900,17 @@ async function runHookDispatch(
     // A shipped tool needs no tool paths here, so the shipped ones stand in where no team config was read.
     const place = localConfig === null ? undefined : { scope: localConfig.scope, toolPaths: teamConfig?.toolPaths ?? {}, toolRoots: localConfig.toolRoots ?? {} };
 
-    if (claudeHookRunsInAnotherHost(tool, process.env, !selfCopilotCopyLoaded, place, event)) return;
+    if (claudeHookRunsInAnotherHost(tool, process.env, !selfCopilotCopyLoaded, place, event)) return clean;
 
     if (!bgOnly && tool === 'copilot') {
-      if (options.copilotGlobal && selfCopilotCopyLoaded) return;
+      if (options.copilotGlobal && selfCopilotCopyLoaded) return clean;
       const { copilotBuiltinDisabled, copilotBuiltinInstalled } = await import('./hooks.js');
 
-      if (!await copilotBuiltinInstalled(event, matcher, options.copilotGlobal ? null : localConfig)) return;
+      if (!await copilotBuiltinInstalled(event, matcher, options.copilotGlobal ? null : localConfig)) return clean;
 
-      if (await copilotBuiltinDisabled(localConfig, event, matcher)) return;
+      if (await copilotBuiltinDisabled(localConfig, event, matcher)) return clean;
 
-      if (!claimCopilotHookEvent(event, matcher, raw)) return;
+      if (!claimCopilotHookEvent(event, matcher, raw)) return clean;
     }
 
     // Outside any scope, a tool call's or a prompt's background pass has no
@@ -759,7 +920,7 @@ async function runHookDispatch(
     if (bgOnly && noScopeBackground) {
       log.debug(`[hook-dispatch] ${event}/${tool} no scope`);
 
-      return;
+      return clean;
     }
 
     const handlers = filterHandlersForConfig(buildHandlerRegistry(), localConfig);
@@ -781,9 +942,9 @@ async function runHookDispatch(
         stdin[GIT_AT_STOP_PAYLOAD_KEY] = await readGitStateAtStop(cwd);
       }
 
-      await runDispatch(dispatcher, event, matcher, stdin, tool, 'background');
+      const bgResult = await runDispatch(dispatcher, event, matcher, stdin, tool, 'background');
 
-      return;
+      return { hadHandlerTimeout: bgResult.hadHandlerTimeout };
     }
 
     // The session's mode and launcher, resolved once here: background passes read them from the payload, never from their
@@ -809,6 +970,9 @@ async function runHookDispatch(
     let settling: Promise<void> | undefined;
 
     if (!noScopeBackground && dispatcher.hasBackground(event, matcher)) {
+      // Capture trusted host session ID BEFORE synthesizing any PID fallback: worker reuse requires a stable host ID.
+      const hostSessionId = trustedHostSessionId(stdin);
+
       // Preserve one fallback ID across the parent and detached child. Without
       // this, hosts that omit session_id produce different PID-based IDs and
       // the foreground and post-pull paths can claim the same hint twice.
@@ -819,7 +983,7 @@ async function runHookDispatch(
       // The background pass reads a workflow launch from the payload, never from its own environment, which a child
       // started through WMI does not inherit. Only this process's environment can set it (#1176); null says it has none.
       stdin[LAUNCH_PAYLOAD_KEY] = launchPayload();
-      settling = scheduleBackground(event, tool, matcher, JSON.stringify(stdin), cwd, stdin, localConfig);
+      settling = scheduleBackground(event, tool, matcher, JSON.stringify(stdin), cwd, hostSessionId, localConfig);
     }
 
     // Grok fires an extra Stop when the session closes. Nothing is left to continue, the host waits at most
@@ -828,7 +992,7 @@ async function runHookDispatch(
       && (toolOf(tool)?.base ?? tool) === 'grok'
       && (stdin.reason === 'channel_closed' || stdin.reason === 'shutdown');
 
-    let output = grokClosingStop ? null : await runDispatch(dispatcher, event, matcher, stdin, tool, 'foreground');
+    let output = grokClosingStop ? null : (await runDispatch(dispatcher, event, matcher, stdin, tool, 'foreground')).output;
 
     // agy's one hooks.json entry runs the team's hooks too, through the bridge, and agy reads its own reply shape.
     if (agy) {
@@ -853,4 +1017,6 @@ async function runHookDispatch(
     // A git hook is silent and a detached child discards its stderr: debug.log is their only trace.
     log.persist(message);
   }
+
+  return clean;
 }

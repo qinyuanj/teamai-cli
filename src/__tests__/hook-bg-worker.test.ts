@@ -4,12 +4,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { signalPid } from '@teamai/shared/process-group';
+import { PULL_TIMEOUT_MS } from '../hook-handlers.js';
 
 const { mockSpawn, mockDispatcher } = vi.hoisted(() => ({
   mockSpawn: vi.fn(),
   mockDispatcher: {
     hasBackground: vi.fn((_event: string, _matcher: string) => true),
-    dispatch: vi.fn(async (_event: string, _matcher: string, _stdin: Record<string, unknown>, _tool: string, _mode: string): Promise<{ errors: never[]; output: string | null }> => ({ errors: [], output: null })),
+    dispatch: vi.fn(async (
+      _event: string,
+      _matcher: string,
+      _stdin: Record<string, unknown>,
+      _tool: string,
+      _mode: string,
+    ): Promise<{ errors: Array<{ handlerName: string; error: Error; timedOut?: boolean }>; output: string | null }> => ({ errors: [], output: null })),
   },
 }));
 
@@ -23,16 +30,19 @@ vi.mock('node:child_process', async (importOriginal) => ({
   spawn: mockSpawn,
 }));
 
-const { hookDispatchCli } = await import('../hook-dispatch-cli.js');
+const { hookDispatchCli, trySpawnDetachedViaWmi } = await import('../hook-dispatch-cli.js');
 const {
-  BgWorkerEnvelopeSchema,
+  BG_WORKER_PASS_TIMEOUT_MS,
+  BG_WORKER_PROTOCOL,
   computeBgWorkerDir,
+  inspectLatestGeneration,
   runBgWorker,
   submitBackgroundToWorker,
 } = await import('../hook-bg-worker.js');
 const { log } = await import('@teamai/shared/log');
 
 type Envelope = import('../hook-bg-worker.js').BgWorkerEnvelope;
+type TerminateReason = import('../hook-bg-worker.js').BgWorkerTerminateReason;
 
 function fakePowerShell(code: number | null, onLaunch?: () => void) {
   const handlers = new Map<string, ((...args: unknown[]) => void)[]>();
@@ -41,10 +51,13 @@ function fakePowerShell(code: number | null, onLaunch?: () => void) {
   const stream = { on: () => stream };
 
   return {
+    pid: 41234,
     stdout: stream,
     stderr: stream,
+    kill: vi.fn(() => true),
     on(event: string, cb: (...args: unknown[]) => void) {
       handlers.set(event, [...(handlers.get(event) ?? []), cb]);
+
       if (!scheduled) {
         scheduled = true;
         setTimeout(() => {
@@ -52,6 +65,25 @@ function fakePowerShell(code: number | null, onLaunch?: () => void) {
           fire('close', code);
         }, 5);
       }
+
+      return this;
+    },
+  };
+}
+
+function hangingPowerShell() {
+  const handlers = new Map<string, ((...args: unknown[]) => void)[]>();
+  const stream = { on: () => stream };
+  const kill = vi.fn(() => true);
+
+  return {
+    pid: 41235,
+    stdout: stream,
+    stderr: stream,
+    kill,
+    on(event: string, cb: (...args: unknown[]) => void) {
+      handlers.set(event, [...(handlers.get(event) ?? []), cb]);
+
       return this;
     },
   };
@@ -68,6 +100,7 @@ function fakeNodeChild() {
 
 async function waitUntil(check: () => boolean, timeoutMs = 3000, label = 'condition'): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+
   while (!check()) {
     if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -77,39 +110,85 @@ async function waitUntil(check: () => boolean, timeoutMs = 3000, label = 'condit
 function writePayload(dir: string, name: string, payload: Record<string, unknown>): string {
   const file = path.join(dir, name);
   fs.writeFileSync(file, JSON.stringify(payload));
-  return file;
-}
 
-function readStateFile(dir: string): { phase: string; workerId: string; generation: number; workerPid?: number } | null {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
-  } catch {
-    return null;
-  }
+  return file;
 }
 
 function deadPid(): number {
   for (let pid = 3_500_000; pid < 3_600_000; pid += 1) {
     if (signalPid(pid, 0) === 'gone') return pid;
   }
+
   throw new Error('No unused pid found');
 }
 
-function makeQueueEnvelope(dir: string, marker: string): Envelope {
-  const parsed = BgWorkerEnvelopeSchema.parse({
-    protocol: 1,
-    dispatchId: crypto.randomUUID(),
-    event: 'post-tool-use',
-    tool: 'codex',
-    matcher: '*',
-    payload: JSON.stringify({ session_id: 's-q', cwd: dir, marker }),
-    home: os.tmpdir(),
-    submittedAt: Date.now(),
-  });
-  return parsed;
+function seedTicket(dir: string, generation: number, workerId: string, opts: { starterPid?: number; createdAt?: number; starterDeadlineAt?: number } = {}): void {
+  fs.mkdirSync(path.join(dir, 'pending'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
+  const now = opts.createdAt ?? Date.now();
+  fs.writeFileSync(path.join(dir, `gen-${generation}.ticket.json`), JSON.stringify({
+    protocol: BG_WORKER_PROTOCOL,
+    generation,
+    workerId,
+    starterPid: opts.starterPid ?? process.pid,
+    createdAt: now,
+    starterDeadlineAt: opts.starterDeadlineAt ?? now + 8_000,
+  }));
 }
 
-describe('Windows post-tool-use background worker reuse (regression)', () => {
+function seedReady(dir: string, generation: number, workerId: string, workerPid = process.pid): void {
+  fs.writeFileSync(path.join(dir, `gen-${generation}.ready.json`), JSON.stringify({
+    protocol: BG_WORKER_PROTOCOL,
+    generation,
+    workerId,
+    workerPid,
+    readyAt: Date.now(),
+  }));
+}
+
+function stopLatestGeneration(dir: string): void {
+  const latest = inspectLatestGeneration(dir);
+
+  if (!latest || latest.stop || !latest.ticket) return;
+  fs.writeFileSync(path.join(dir, `gen-${latest.generation}.stop.json`), JSON.stringify({
+    protocol: BG_WORKER_PROTOCOL,
+    generation: latest.generation,
+    workerId: latest.ticket.workerId,
+    reason: 'idle',
+    stoppedAt: Date.now(),
+  }));
+}
+
+function hostPayloadFor(tool: string, sessionId: string | undefined, command: string, cwd: string): Record<string, unknown> {
+  if (tool === 'pi') {
+    // Realistic Pi tool_execution_end payload from src/pi-hooks.ts: no synthetic hook_event_name, transcript_path, or tool_use_id.
+    const base: Record<string, unknown> = {
+      cwd,
+      tool_name: 'bash',
+      tool_input: { command },
+      tool_response: 'ok',
+      tool_status: 'success',
+    };
+
+    if (sessionId !== undefined) base.session_id = sessionId;
+
+    return base;
+  }
+
+  const base: Record<string, unknown> = {
+    cwd,
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Bash',
+    tool_input: { command },
+    tool_response: 'ok',
+  };
+
+  if (sessionId !== undefined) base.session_id = sessionId;
+
+  return base;
+}
+
+describe.skipIf(process.platform !== 'win32')('Windows post-tool-use background worker reuse (regression)', () => {
   let root: string;
   let home: string;
   let project: string;
@@ -119,37 +198,38 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
 
   beforeEach(() => {
     previousCwd = process.cwd();
-    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-bg-worker-')));
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'teamai-bg-reuse-')));
     home = path.join(root, 'home');
     project = path.join(root, 'project');
     const teamRepo = path.join(home, '.teamai', 'team-repo');
     fs.mkdirSync(teamRepo, { recursive: true });
     fs.mkdirSync(project, { recursive: true });
-    writeTeamConfig(teamRepo, home);
+    fs.writeFileSync(path.join(teamRepo, 'teamai.yaml'), 'team: test-team\nrepo: https://example.com/team.git\nprovider: git\n');
+    fs.writeFileSync(path.join(home, '.teamai', 'config.yaml'), [
+      'repo:',
+      `  localPath: ${teamRepo.replace(/\\/g, '/')}`,
+      '  remote: https://example.com/team.git',
+      'username: tester',
+      'scope: user',
+      '',
+    ].join('\n'));
+
     vi.stubEnv('HOME', home);
     vi.stubEnv('USERPROFILE', home);
     vi.stubEnv('TEAMAI_BG_WORKER_IDLE_MS', '2000');
-    vi.stubEnv('TEAMAI_WORKFLOW_ATTEMPT', '');
-    vi.stubEnv('TEAMAI_EPHEMERAL_CONFIG', '');
-    vi.stubEnv('TEAMAI_LAUNCHED_BY', '');
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
     vi.spyOn(log, 'debug').mockImplementation(() => {});
+
     mockDispatcher.hasBackground.mockReset().mockImplementation((_event: string, matcher: string) => matcher === '*');
-    mockDispatcher.dispatch.mockReset().mockResolvedValue({ errors: [], output: null });
+    mockDispatcher.dispatch.mockReset().mockImplementation(async () => ({ errors: [], output: null }));
     workerDirs.length = 0;
     installMockSpawn(runningWorkers, {}, workerDirs);
   });
 
-  function writeTeamConfig(teamRepo: string, homeDir: string) {
-    fs.mkdirSync(teamRepo, { recursive: true });
-    fs.writeFileSync(path.join(teamRepo, 'teamai.yaml'), 'team: test\nrepo: https://example.com/team.git\nprovider: git\n');
-    fs.mkdirSync(path.join(homeDir, '.teamai'), { recursive: true });
-    fs.writeFileSync(path.join(homeDir, '.teamai', 'config.yaml'), [
-      'repo:', `  localPath: ${teamRepo.replace(/\\/g, '/')}`, '  remote: https://example.com/team.git', 'username: tester', 'scope: user', '',
-    ].join('\n'));
-  }
-
-  function installMockSpawn(workers: Promise<void>[], options: { wmiRefusesWorker?: () => boolean } = {}, dirs: string[] = workerDirs) {
+  function installMockSpawn(
+    workers: Promise<void>[],
+    options: { wmiRefusesWorker?: () => boolean; onWorkerTerminate?: (reason: TerminateReason) => void } = {},
+    dirs: string[] = workerDirs,
+  ) {
     mockSpawn.mockReset().mockImplementation((command: string, argv: string[]) => {
       const isPowerShell = /powershell\.exe$/i.test(String(command));
       const script = argv.at(-1) ?? '';
@@ -158,6 +238,7 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
 
       if (!isPowerShell) {
         if (argv.includes('--bg-worker') && options.wmiRefusesWorker?.()) throw new Error('plain worker spawn refused');
+
         return fakeNodeChild();
       }
 
@@ -169,6 +250,7 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
           const p = hookDispatchCli('post-tool-use', toolMatch?.[1] ?? 'codex', '*', {
             bgWorker: workerMatch[1],
             bgWorkerId: workerMatch[2],
+            onWorkerTerminate: options.onWorkerTerminate ?? (() => {}),
           });
           workers.push(p);
         }
@@ -184,34 +266,30 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
     return mockSpawn.mock.calls.filter(([, argv]) => Array.isArray(argv) && argv.includes('--bg-only'));
   }
 
-  async function dispatchOne(tool: string, sessionId: string, command: string, cwd = project, matcher = '*') {
-    const stdinFile = writePayload(root, `stdin-${tool}-${crypto.randomUUID()}.json`, {
-      session_id: sessionId,
-      cwd,
-      hook_event_name: 'PostToolUse',
-      tool_name: 'Bash',
-      tool_input: { command },
-      tool_response: 'ok',
-    });
+  async function dispatchOne(tool: string, sessionId: string | undefined, command: string, cwd = project, matcher = '*') {
+    const stdinFile = writePayload(root, `stdin-${tool}-${crypto.randomUUID()}.json`, hostPayloadFor(tool, sessionId, command, cwd));
     await hookDispatchCli('post-tool-use', tool, matcher, { stdinFile });
   }
 
   afterEach(async () => {
-    for (const dir of workerDirs) {
-      const state = readStateFile(dir) as ({ phase: string } & Record<string, unknown>) | null;
-      if (state && state.phase === 'ready') {
-        fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...state, phase: 'stopping', updatedAt: Date.now() }));
-      }
-    }
+    for (const dir of workerDirs) stopLatestGeneration(dir);
+
     for (let round = 0; round < 8; round++) {
       await new Promise((resolve) => setTimeout(resolve, 20));
       await Promise.allSettled(runningWorkers.splice(0));
+
       if (runningWorkers.length === 0 && round >= 2) break;
     }
+
     process.chdir(previousCwd);
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('sets the default worker watchdog budget above the 120s handler timeouts', () => {
+    expect(BG_WORKER_PASS_TIMEOUT_MS).toBeGreaterThan(PULL_TIMEOUT_MS);
+    expect(BG_WORKER_PASS_TIMEOUT_MS).toBeGreaterThanOrEqual(135_000);
   });
 
   it.each(['codex', 'pi'])('spawns only one WMI PowerShell background worker across 3 consecutive %s post-tool-use calls', async (tool) => {
@@ -224,6 +302,14 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
     expect(bgOnlyNodeCalls()).toHaveLength(0);
     const tools = mockDispatcher.dispatch.mock.calls.filter((call) => call[4] === 'background').map((call) => call[3]);
     expect(tools).toEqual([tool, tool, tool]);
+  });
+
+  it.each(['codex', 'pi'])('falls back to single-shot background spawn when %s payload omits a trusted host session id', async (tool) => {
+    await dispatchOne(tool, undefined, 'git status');
+    const scripts = psCalls().map(([, argv]) => String(argv.at(-1)));
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]).toContain('--bg-only');
+    expect(scripts[0]).not.toContain('--bg-worker');
   });
 
   it('keeps codex and pi workers separate even with identical session id and cwd', async () => {
@@ -260,7 +346,9 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
     const written: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown, cb?: unknown) => {
       if (typeof chunk === 'string' || chunk instanceof Uint8Array) written.push(chunk.toString());
+
       if (typeof cb === 'function') cb();
+
       return true;
     });
 
@@ -281,6 +369,7 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
     vi.stubEnv('TEAMAI_API_BASE_URL', '');
 
     for (let i = 0; i < 3; i++) await dispatchOne('codex', 'sess-zero', 'c', plainDir);
+
     for (let i = 0; i < 3; i++) await dispatchOne('codex', 'sess-zero', 'c', project, 'Bash');
 
     expect(mockSpawn).not.toHaveBeenCalled();
@@ -326,20 +415,77 @@ describe('Windows post-tool-use background worker reuse (regression)', () => {
     await waitUntil(() => mockDispatcher.dispatch.mock.calls.filter(([, , , , mode]) => mode === 'background').length === 2, 3000, 'first two background runs');
     expect(psCalls()).toHaveLength(1);
 
-    const statePath = mockSpawn.mock.calls.map(([, argv]) => String(argv.at(-1))).map((script) => /--bg-worker\s+"?([^"'\s]+)"?/.exec(script)?.[1]).find((d): d is string => !!d);
-    expect(statePath).toBeTruthy();
-    const dir = statePath as string;
-    await Promise.allSettled(runningWorkers);
+    const dir = workerDirs[0];
+    expect(dir).toBeTruthy();
+    await Promise.allSettled(runningWorkers.splice(0));
     process.chdir(previousCwd);
-    const firstState = readStateFile(dir);
-    expect(firstState?.phase).toBe('stopping');
-    expect(firstState?.generation).toBe(1);
+    const firstGen = inspectLatestGeneration(dir);
+    expect(firstGen?.generation).toBe(1);
+    expect(firstGen?.stop?.reason).toBe('idle');
 
     await dispatchOne('codex', 'sess-idle', 'three');
     await waitUntil(() => mockDispatcher.dispatch.mock.calls.filter(([, , , , mode]) => mode === 'background').length === 3, 3000, 'post-idle cold start run');
-    await waitUntil(() => readStateFile(dir)?.phase === 'ready' && readStateFile(dir)?.generation === 2, 2000, 'generation 2 ready');
-    expect(readStateFile(dir)?.generation).toBe(2);
+    await waitUntil(() => inspectLatestGeneration(dir)?.generation === 2 && inspectLatestGeneration(dir)?.ready !== null, 2000, 'generation 2 ready');
     expect(psCalls()).toHaveLength(2);
+  });
+
+  it('terminates the worker generation on a single-handler timeout so a fresh successor handles the next call', async () => {
+    const terminated: TerminateReason[] = [];
+    installMockSpawn(runningWorkers, { onWorkerTerminate: (reason) => terminated.push(reason) }, workerDirs);
+    let bgCount = 0;
+    mockDispatcher.dispatch.mockImplementation(async (_e, _m, _s, _t, mode) => {
+      if (mode !== 'background') return { errors: [], output: null };
+      bgCount += 1;
+
+      if (bgCount === 1) {
+        return { errors: [{ handlerName: 'slow-handler', error: new Error('timeout'), timedOut: true }], output: null };
+      }
+
+      return { errors: [], output: null };
+    });
+
+    await dispatchOne('codex', 'sess-taint', 'first');
+    await waitUntil(() => terminated.length === 1, 3000, 'first worker terminated on handler timeout');
+    expect(terminated).toEqual(['handler-timeout']);
+    const dir = workerDirs[0];
+    expect(inspectLatestGeneration(dir)?.stop?.reason).toBe('handler-timeout');
+
+    await dispatchOne('codex', 'sess-taint', 'second');
+    await waitUntil(() => bgCount === 2, 3000, 'second event processed by generation 2');
+    expect(inspectLatestGeneration(dir)?.generation).toBe(2);
+    expect(psCalls()).toHaveLength(2);
+  });
+
+  it('bounds a hanging WMI launch by timeoutMs, withdraws unclaimed payloads, and avoids double delivery when already claimed', async () => {
+    const ps1 = hangingPowerShell();
+    mockSpawn.mockReset().mockReturnValueOnce(ps1);
+    const t0 = Date.now();
+    const resUnclaimed = await trySpawnDetachedViaWmi('node', ['cli.js'], { platform: 'win32', stdin: '{"a":1}', timeoutMs: 60 });
+    const elapsed = Date.now() - t0;
+
+    expect(resUnclaimed).toBe(false);
+    expect(elapsed).toBeLessThan(1_000);
+    expect(ps1.kill).toHaveBeenCalledTimes(1);
+
+    const ps2 = hangingPowerShell();
+    mockSpawn.mockReset().mockImplementationOnce((_cmd: string, argv: string[]) => {
+      const script = String(argv.at(-1));
+      const match = /--stdin-file\s+"?([^"'\s]+\.json)"?/.exec(script);
+
+      if (match) setTimeout(() => { fs.rmSync(match[1], { force: true }); }, 15);
+
+      return ps2;
+    });
+
+    const resClaimed = await trySpawnDetachedViaWmi('node', ['cli.js'], { platform: 'win32', stdin: '{"a":2}', timeoutMs: 80 });
+    expect(resClaimed).toBe(true);
+    expect(ps2.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits without dispatching when a --bg-only stdinFile was already withdrawn by the parent', async () => {
+    mockDispatcher.dispatch.mockClear();
+    await hookDispatchCli('post-tool-use', 'codex', '*', { bgOnly: true, stdinFile: path.join(root, 'already-withdrawn.json') });
+    expect(mockDispatcher.dispatch).not.toHaveBeenCalled();
   });
 
   it('moves the worker cwd out of a git worktree before idling so git worktree remove succeeds', async () => {
@@ -373,38 +519,52 @@ describe('background worker state machine fault injection', () => {
   });
 
   afterEach(async () => {
+    stopLatestGeneration(dir);
     await Promise.allSettled(loops.splice(0));
     process.chdir(previousCwd);
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function startLoop(workerId: string, runEvent: (e: Envelope) => Promise<void>, extra: { idleTimeoutMs?: number; passTimeoutMs?: number } = {}) {
+  function startLoop(
+    workerId: string,
+    runEvent: (e: Envelope) => Promise<'ok' | 'tainted' | void>,
+    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; heartbeatMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
+  ) {
     const p = runBgWorker({
-      dir,
+      dir: extra.dir ?? dir,
       workerId,
       idleTimeoutMs: extra.idleTimeoutMs ?? 200,
       passTimeoutMs: extra.passTimeoutMs ?? 5_000,
       pollMs: 10,
-      heartbeatMs: 100,
-    }, { runEvent }).catch(() => {});
+      heartbeatMs: extra.heartbeatMs ?? 100,
+      sweepBaseDir: extra.sweepBaseDir,
+      abandonedPendingTtlMs: extra.abandonedPendingTtlMs,
+      tmpTtlMs: extra.tmpTtlMs,
+    }, { runEvent, onTerminate: extra.onTerminate }).catch(() => {});
     loops.push(p);
+
     return p;
   }
 
-  function spawnerFor(runEvent: (e: Envelope) => Promise<void>, extra: { idleTimeoutMs?: number; passTimeoutMs?: number } = {}) {
+  function spawnerFor(
+    runEvent: (e: Envelope) => Promise<'ok' | 'tainted' | void>,
+    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; onTerminate?: (reason: TerminateReason) => void } = {},
+  ) {
     const started: string[] = [];
+
     return {
       started,
       spawnWorker: async (workerId: string) => {
         started.push(workerId);
         setTimeout(() => { void startLoop(workerId, runEvent, extra); }, 10);
+
         return true;
       },
     };
   }
 
-  it('returns fallback and cleans pending when spawnWorker reports failure', async () => {
+  it('returns fallback, cleans pending, and writes spawn-failed stop marker when spawnWorker fails', async () => {
     const result = await submitBackgroundToWorker(
       { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'spawn-fails', home: os.tmpdir() },
       { spawnWorker: async () => false, ackTimeoutMs: 500 },
@@ -412,10 +572,10 @@ describe('background worker state machine fault injection', () => {
 
     expect(result).toBe('fallback');
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
-    expect(readStateFile(dir)?.phase).toBe('stopping');
+    expect(inspectLatestGeneration(dir)?.stop?.reason).toBe('spawn-failed');
   });
 
-  it('coalesces 8 concurrent cold-start submitters onto one worker and runs every envelope once', async () => {
+  it('coalesces 8 concurrent cold-start submitters onto one immutable ticket and runs every envelope once', async () => {
     const seen: string[] = [];
     const { started, spawnWorker } = spawnerFor(async (env) => { seen.push(env.payload); });
 
@@ -429,41 +589,67 @@ describe('background worker state machine fault injection', () => {
     expect(started).toHaveLength(1);
     await waitUntil(() => seen.length === 8, 3000, 'all 8 envelopes executed');
     expect(seen.sort()).toEqual(Array.from({ length: 8 }, (_, i) => `m-${i}`).sort());
-    await waitUntil(() => readStateFile(dir)?.phase === 'stopping', 3000, 'idle exit to stopping');
+    await waitUntil(() => inspectLatestGeneration(dir)?.stop?.reason === 'idle', 3000, 'idle exit');
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
-    expect(fs.readdirSync(path.join(dir, 'claimed'))).toEqual([]);
-    expect(fs.readdirSync(path.join(dir, 'processing'))).toEqual([]);
+  });
+
+  it('elects strictly one successor generation under deterministic interleaving when two submitters race on a dead prior generation', async () => {
+    const stalePid = deadPid();
+    seedTicket(dir, 1, 'dead-worker', { starterPid: stalePid, createdAt: Date.now() - 20_000 });
+    seedReady(dir, 1, 'dead-worker', stalePid);
+
+    const seen: string[] = [];
+    const { started, spawnWorker } = spawnerFor(async (env) => { seen.push(env.payload); });
+    const origLink = fs.linkSync;
+    let eexistObserved = false;
+
+    vi.spyOn(fs, 'linkSync').mockImplementation((existingPath, newPath) => {
+      if (!eexistObserved && String(newPath).endsWith('gen-2.ticket.json')) {
+        // Interleave a competing starter winning gen-2.ticket.json right before this caller's linkSync.
+        seedTicket(dir, 2, 'winner-gen-2');
+        void startLoop('winner-gen-2', async (env) => { seen.push(env.payload); }, { idleTimeoutMs: 300 });
+        eexistObserved = true;
+      }
+
+      return origLink(existingPath, newPath);
+    });
+
+    const results = await Promise.all([
+      submitBackgroundToWorker({ dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'race-a', home: os.tmpdir() }, { spawnWorker, ackTimeoutMs: 4_000 }),
+      submitBackgroundToWorker({ dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'race-b', home: os.tmpdir() }, { spawnWorker, ackTimeoutMs: 4_000 }),
+    ]);
+
+    expect(eexistObserved).toBe(true);
+    expect(results).toEqual(['worker', 'worker']);
+    // Loser hit EEXIST, left winner's ticket untouched, and never spawned a duplicate worker.
+    expect(started).toHaveLength(0);
+    expect(inspectLatestGeneration(dir)?.generation).toBe(2);
+    expect(inspectLatestGeneration(dir)?.ticket?.workerId).toBe('winner-gen-2');
+    await waitUntil(() => seen.length === 2, 3000, 'both race envelopes executed by winner');
+    expect(seen.sort()).toEqual(['race-a', 'race-b']);
   });
 
   it('withdraws pending on ack timeout when never claimed so fallback never double-delivers', async () => {
     const result = await submitBackgroundToWorker(
       { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'never-claimed', home: os.tmpdir() },
-      {
-        spawnWorker: async () => true,
-        ackTimeoutMs: 150,
-        starterTimeoutMs: 10_000,
-        pollMs: 15,
-      },
+      { spawnWorker: async () => true, ackTimeoutMs: 120, starterTimeoutMs: 10_000, pollMs: 15 },
     );
 
     expect(result).toBe('fallback');
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
-    expect(fs.readdirSync(path.join(dir, 'claimed'))).toEqual([]);
   });
 
-  it('treats an envelope claimed before withdrawal completes as handed off and never falls back', async () => {
-    let claimedFile = '';
+  it('treats an envelope unlinked by the worker before withdrawal completes as handed off and never falls back', async () => {
     const result = await submitBackgroundToWorker(
       { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'claimed-late', home: os.tmpdir() },
       {
         spawnWorker: async () => {
           setTimeout(() => {
             const names = fs.readdirSync(path.join(dir, 'pending'));
-            if (names[0]) {
-              claimedFile = path.join(dir, 'claimed', names[0]);
-              fs.renameSync(path.join(dir, 'pending', names[0]), claimedFile);
-            }
-          }, 40);
+
+            if (names[0]) fs.unlinkSync(path.join(dir, 'pending', names[0]));
+          }, 30);
+
           return true;
         },
         ackTimeoutMs: 60,
@@ -473,89 +659,140 @@ describe('background worker state machine fault injection', () => {
     );
 
     expect(result).toBe('worker');
-    expect(claimedFile).not.toBe('');
-    expect(fs.existsSync(claimedFile)).toBe(true);
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
   });
 
-  it('reclaims a dead holder lock, requeues unstarted claimed items, and never replays orphaned processing items', async () => {
-    const stalePid = deadPid();
-    const layoutDirs = ['pending', 'claimed', 'processing', 'tmp'];
-    for (const sub of layoutDirs) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  it('distinguishes EBUSY and EPERM withdrawal errors from ENOENT and returns unknown instead of worker or fallback', async () => {
+    for (const code of ['EBUSY', 'EPERM'] as const) {
+      const subDir = fs.realpathSync(fs.mkdtempSync(path.join(dir, `err-${code}-`)));
+      const origUnlink = fs.unlinkSync;
+      const spy = vi.spyOn(fs, 'unlinkSync').mockImplementation((target) => {
+        if (String(target).includes('pending')) throw Object.assign(new Error(code), { code });
 
-    const statePath = path.join(dir, 'state.json');
-    fs.writeFileSync(statePath, JSON.stringify({
-      protocol: 1,
-      phase: 'ready',
-      workerId: 'dead-worker-id',
-      generation: 4,
-      starterPid: stalePid,
-      starterToken: 'old-token',
-      workerPid: stalePid,
-      createdAt: Date.now() - 20_000,
-      updatedAt: Date.now() - 10_000,
-    }));
+        return origUnlink(target);
+      });
 
-    const lockDir = path.join(dir, 'lock');
-    fs.mkdirSync(lockDir);
-    fs.writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ token: 'stale-lock', pid: stalePid, createdAt: Date.now() - 5000 }));
-    const past = new Date(Date.now() - 10_000);
-    fs.utimesSync(lockDir, past, past);
-
-    const claimedEnv = makeQueueEnvelope(dir, 'from-claimed');
-    const processingEnv = makeQueueEnvelope(dir, 'from-processing');
-    fs.writeFileSync(path.join(dir, 'claimed', `${claimedEnv.dispatchId}.json`), JSON.stringify(claimedEnv));
-    fs.writeFileSync(path.join(dir, 'processing', `${processingEnv.dispatchId}.json`), JSON.stringify(processingEnv));
-
-    const seen: string[] = [];
-    const { spawnWorker } = spawnerFor(async (env) => { seen.push(env.payload); });
-
-    const result = await submitBackgroundToWorker(
-      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: JSON.stringify({ marker: 'fresh' }), home: os.tmpdir() },
-      { spawnWorker, ackTimeoutMs: 4_000 },
-    );
-
-    expect(result).toBe('worker');
-    await waitUntil(() => seen.length === 2, 3000, 'claimed requeue + fresh run, no processing replay');
-    const markers = seen.map((raw) => JSON.parse(raw).marker).sort();
-    expect(markers).toEqual(['fresh', 'from-claimed']);
-
-    await waitUntil(() => readStateFile(dir)?.phase === 'ready' && readStateFile(dir)?.generation === 5, 2000, 'generation 5 ready');
-    expect(fs.existsSync(path.join(dir, 'lock'))).toBe(false);
-    expect(fs.readdirSync(path.join(dir, 'processing'))).toEqual([]);
+      try {
+        const result = await submitBackgroundToWorker(
+          { dir: subDir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: code, home: os.tmpdir() },
+          { spawnWorker: async () => true, ackTimeoutMs: 60, pollMs: 15 },
+        );
+        expect(result).toBe('unknown');
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 
-  it('bounds a slow handler pass so later envelopes still run and worker stays ready', async () => {
-    const completed: string[] = [];
-    let slowFinished = false;
-    const { spawnWorker } = spawnerFor(async (env) => {
-      const marker = JSON.parse(env.payload).marker as string;
-      if (marker === 'slow') {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        slowFinished = true;
-        return;
+  it('enforces the post-publish ownership boundary when ticket publication throws after pending rename', async () => {
+    // Case A: file still in pending/ when ticket publish throws -> withdraws cleanly and returns fallback.
+    const origLink = fs.linkSync;
+    const failLink = vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      if (String(to).includes('.ticket.json')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+
+      return origLink(from, to);
+    });
+    const resWithdrawn = await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'post-pub-a', home: os.tmpdir() },
+      { spawnWorker: async () => true, ackTimeoutMs: 500 },
+    );
+    expect(resWithdrawn).toBe('fallback');
+    expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
+
+    // Case B: worker consumes pending/ right as ticket publish throws -> ENOENT on withdraw -> returns worker (no fallback).
+    failLink.mockImplementation((from, to) => {
+      if (String(to).includes('.ticket.json')) {
+        for (const name of fs.readdirSync(path.join(dir, 'pending'))) fs.unlinkSync(path.join(dir, 'pending', name));
+        throw Object.assign(new Error('denied'), { code: 'EACCES' });
       }
-      completed.push(marker);
-    }, { passTimeoutMs: 100, idleTimeoutMs: 500 });
+
+      return origLink(from, to);
+    });
+    const resConsumed = await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'post-pub-b', home: os.tmpdir() },
+      { spawnWorker: async () => true, ackTimeoutMs: 500 },
+    );
+    expect(resConsumed).toBe('worker');
+  });
+
+  it('stops and terminates the worker on watchdog timeout without running the next envelope in the same worker, then successor handles remaining pending items', async () => {
+    const ranByWorker: Array<{ workerId: string; marker: string }> = [];
+    const terminated: TerminateReason[] = [];
+    let slowSettled = false;
+    let overlappedInOldWorker = false;
+    let firstWorkerId = '';
+
+    const spawnWorker = async (workerId: string) => {
+      if (!firstWorkerId) firstWorkerId = workerId;
+      setTimeout(() => {
+        void startLoop(workerId, async (env) => {
+          const marker = JSON.parse(env.payload).marker as string;
+          ranByWorker.push({ workerId, marker });
+
+          if (marker === 'slow') {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            slowSettled = true;
+
+            return 'ok';
+          }
+
+          if (workerId === firstWorkerId && !slowSettled) overlappedInOldWorker = true;
+
+          return 'ok';
+        }, { passTimeoutMs: 90, idleTimeoutMs: 500, onTerminate: (reason) => terminated.push(reason) });
+      }, 10);
+
+      return true;
+    };
 
     const submit = (marker: string) => submitBackgroundToWorker(
       { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: JSON.stringify({ marker }), home: os.tmpdir() },
       { spawnWorker, ackTimeoutMs: 4_000 },
     );
 
-    await submit('slow');
-    await waitUntil(() => fs.readdirSync(path.join(dir, 'processing')).length === 1, 2000, 'slow pass started');
-    const t0 = Date.now();
-    await Promise.all([submit('fast-1'), submit('fast-2')]);
-    await waitUntil(() => completed.length === 2, 400, 'fast envelopes completed despite slow pass');
-    const elapsed = Date.now() - t0;
+    expect(await submit('slow')).toBe('worker');
+    await waitUntil(() => ranByWorker.some((r) => r.marker === 'slow'), 2000, 'slow pass started');
 
-    expect(elapsed).toBeLessThan(550);
-    expect(slowFinished).toBe(false);
-    expect(readStateFile(dir)?.phase).toBe('ready');
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    const fastResults = await Promise.all([submit('fast-1'), submit('fast-2')]);
+    expect(fastResults).toEqual(['worker', 'worker']);
+    await waitUntil(() => ranByWorker.filter((r) => r.marker.startsWith('fast-')).length === 2, 3000, 'fast envelopes handled by successor');
+
+    expect(terminated).toEqual(['pass-timeout']);
+    expect(overlappedInOldWorker).toBe(false);
+    // Old worker never ran fast-1 or fast-2; successor generation ran them and never replayed slow.
+    expect(ranByWorker.filter((r) => r.workerId === firstWorkerId).map((r) => r.marker)).toEqual(['slow']);
+    expect(ranByWorker.filter((r) => r.workerId !== firstWorkerId).map((r) => r.marker).sort()).toEqual(['fast-1', 'fast-2']);
+    expect(inspectLatestGeneration(dir)?.generation).toBe(2);
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
-    expect(fs.readdirSync(path.join(dir, 'processing'))).toEqual([]);
+  });
+
+  it('never lets a paused old heartbeat overwrite a successor generation', async () => {
+    seedTicket(dir, 1, 'w1');
+    const origRename = fs.renameSync;
+    let interceptedOldHb = false;
+
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (!interceptedOldHb && String(to).endsWith('gen-1.hb.json')) {
+        interceptedOldHb = true;
+        // Advance successor generation 2 to ready BEFORE old gen-1 heartbeat finishes renaming.
+        seedTicket(dir, 2, 'w2');
+        seedReady(dir, 2, 'w2', process.pid);
+      }
+
+      return origRename(from, to);
+    });
+
+    const oldLoop = startLoop('w1', async () => {}, { idleTimeoutMs: 1_000, heartbeatMs: 30 });
+    await waitUntil(() => interceptedOldHb, 2000, 'old heartbeat intercepted');
+    await oldLoop;
+
+    const latest = inspectLatestGeneration(dir);
+    expect(latest?.generation).toBe(2);
+    expect(latest?.ticket?.workerId).toBe('w2');
+    expect(latest?.ready?.workerId).toBe('w2');
+    expect(latest?.stop).toBeNull();
+    const oldStop = JSON.parse(fs.readFileSync(path.join(dir, 'gen-1.stop.json'), 'utf8')) as { reason: string };
+    expect(oldStop.reason).toBe('superseded');
   });
 
   it('never loses an envelope submitted around the idle-exit boundary', async () => {
@@ -579,29 +816,20 @@ describe('background worker state machine fault injection', () => {
     await waitUntil(() => seen.length === 5, 3000, 'all 5 boundary envelopes executed');
     expect(seen.sort()).toEqual(['t-0', 't-85', 't-86', 't-87', 't-late'].sort());
     expect(started.length).toBeLessThanOrEqual(3);
-    await waitUntil(() => fs.readdirSync(path.join(dir, 'claimed')).length === 0, 2000, 'claimed drained');
+    expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
   });
 
-  it('skips malformed or wrong-protocol envelopes without crashing and keeps handling valid work', async () => {
-    for (const sub of ['pending', 'claimed', 'processing', 'tmp']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
-      protocol: 1,
-      phase: 'starting',
-      workerId: 'w-validate',
-      generation: 1,
-      starterPid: process.pid,
-      starterToken: 'tok',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    }));
-    const bad1 = crypto.randomUUID() + '.json';
-    const bad2 = crypto.randomUUID() + '.json';
+  it('drops malformed or wrong-protocol envelopes without crashing and continues handling valid work', async () => {
+    seedTicket(dir, 1, 'w-validate');
+    const bad1 = `${crypto.randomUUID()}.json`;
+    const bad2 = `${crypto.randomUUID()}.json`;
     fs.writeFileSync(path.join(dir, 'pending', bad1), JSON.stringify({ protocol: 99, dispatchId: bad1.replace('.json', '') }));
     fs.writeFileSync(path.join(dir, 'pending', bad2), 'not-json{');
 
     const seen: string[] = [];
     void startLoop('w-validate', async (env) => {
       seen.push(env.payload);
+
       if (seen.length === 1) throw new Error('handler failure for first item');
     }, { idleTimeoutMs: 600 });
 
@@ -614,7 +842,63 @@ describe('background worker state machine fault injection', () => {
     await waitUntil(() => seen.length === 2, 3000, '2 valid envelopes handled despite bad files and throw');
     expect(seen.sort()).toEqual(['good-1', 'good-2']);
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
-    expect(fs.readdirSync(path.join(dir, 'processing'))).toEqual([]);
+  });
+
+  it('falls back immediately before publishing when envelope bytes or pending queue limits are exceeded', async () => {
+    const spawnWorker = vi.fn(async () => true);
+    const tooBig = await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'x'.repeat(2048), home: os.tmpdir() },
+      { spawnWorker, maxEnvelopeBytes: 512 },
+    );
+    expect(tooBig).toBe('fallback');
+    expect(spawnWorker).not.toHaveBeenCalled();
+
+    fs.mkdirSync(path.join(dir, 'pending'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'pending', `${crypto.randomUUID()}.json`), '{}');
+    fs.writeFileSync(path.join(dir, 'pending', `${crypto.randomUUID()}.json`), '{}');
+    const queueFull = await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'ok', home: os.tmpdir() },
+      { spawnWorker, maxPendingItems: 2 },
+    );
+    expect(queueFull).toBe('fallback');
+    expect(spawnWorker).not.toHaveBeenCalled();
+    expect(fs.readdirSync(path.join(dir, 'pending'))).toHaveLength(2);
+  });
+
+  it('sweeps abandoned pending and tmp files across inactive sibling keys without touching active sibling queues', async () => {
+    const base = path.join(dir, 'base');
+    const selfKey = path.join(base, 'key-self');
+    const deadKey = path.join(base, 'key-dead');
+    const liveKey = path.join(base, 'key-live');
+    seedTicket(selfKey, 1, 'w-self');
+    seedTicket(deadKey, 1, 'w-dead', { starterPid: deadPid() });
+    seedReady(deadKey, 1, 'w-dead', deadPid());
+    seedTicket(liveKey, 1, 'w-live');
+    seedReady(liveKey, 1, 'w-live', process.pid);
+
+    const oldPending = path.join(deadKey, 'pending', `${crypto.randomUUID()}.json`);
+    const oldTmp = path.join(deadKey, 'tmp', 'stale.tmp');
+    const livePending = path.join(liveKey, 'pending', `${crypto.randomUUID()}.json`);
+    fs.writeFileSync(oldPending, '{}');
+    fs.writeFileSync(oldTmp, '{}');
+    fs.writeFileSync(livePending, '{}');
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(oldPending, past, past);
+    fs.utimesSync(oldTmp, past, past);
+    fs.utimesSync(livePending, past, past);
+
+    const loop = startLoop('w-self', async () => {}, {
+      dir: selfKey,
+      idleTimeoutMs: 80,
+      sweepBaseDir: base,
+      abandonedPendingTtlMs: 1_000,
+      tmpTtlMs: 1_000,
+    });
+    await loop;
+
+    expect(fs.existsSync(oldPending)).toBe(false);
+    expect(fs.existsSync(oldTmp)).toBe(false);
+    expect(fs.existsSync(livePending)).toBe(true);
   });
 
   it('derives isolated worker directories per tool, session, scope, cwd, and install, rejecting missing identity', () => {

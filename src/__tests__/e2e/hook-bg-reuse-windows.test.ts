@@ -67,20 +67,29 @@ function baseEnv(home: string, tmpDir: string): NodeJS.ProcessEnv {
 
 function invoke(
   world: World,
-  opts: { tool?: string; sessionId: string; cwd?: string; matcher?: string; extra?: Record<string, unknown> },
+  opts: { tool?: string; sessionId?: string; cwd?: string; matcher?: string; extra?: Record<string, unknown> },
 ): Promise<{ code: number | null; ms: number; stdout: string; stderr: string }> {
   const tool = opts.tool ?? 'codex';
   const args = [world.entryPath, 'hook-dispatch', 'post-tool-use', '--tool', tool];
   if (opts.matcher !== undefined) args.push('--matcher', opts.matcher);
-  const payload = {
-    session_id: opts.sessionId,
-    cwd: opts.cwd ?? world.project,
-    hook_event_name: 'PostToolUse',
-    tool_name: tool === 'pi' ? 'bash' : 'Bash',
-    tool_input: { command: 'Get-Date' },
-    tool_response: 'ok',
-    ...opts.extra,
-  };
+  // Realistic Pi tool_execution_end payload from src/pi-hooks.ts omits hook_event_name, transcript_path, and tool_use_id.
+  const basePayload: Record<string, unknown> = tool === 'pi'
+    ? {
+      cwd: opts.cwd ?? world.project,
+      tool_name: 'bash',
+      tool_input: { command: 'Get-Date' },
+      tool_response: 'ok',
+      tool_status: 'success',
+    }
+    : {
+      cwd: opts.cwd ?? world.project,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'Get-Date' },
+      tool_response: 'ok',
+    };
+  if (opts.sessionId !== undefined) basePayload.session_id = opts.sessionId;
+  const payload = { ...basePayload, ...opts.extra };
   const start = Date.now();
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { cwd: opts.cwd ?? world.project, env: baseEnv(world.home, world.tmpDir), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -138,6 +147,7 @@ function trace(world: World) {
   }
   return {
     fg: procs.filter((p) => p.role === 'fg').length,
+    procs,
     workers: procs.filter((p) => p.role === 'worker'),
     workerCount: procs.filter((p) => p.role === 'worker').length,
     bgOnlyCount: procs.filter((p) => p.role === 'bg').length,
@@ -162,14 +172,23 @@ function isPidGone(pid: number): boolean {
 async function waitWorkersGone(world: World, timeoutMs = 12_000): Promise<void> {
   await waitUntil(() => {
     const t = trace(world);
-    return t.workers.every((w) => t.exits.has(w.pid) && isPidGone(w.pid));
-  }, timeoutMs, 'all workers exited');
+    const detached = t.procs.filter((p) => p.role === 'worker' || p.role === 'bg');
+    return detached.every((p) => t.exits.has(p.pid) && isPidGone(p.pid));
+  }, timeoutMs, 'all detached background processes exited');
 }
 
 afterEach(async () => {
   for (const world of worlds.splice(0)) {
     try { await waitWorkersGone(world, 10_000); } catch {}
-    fs.rmSync(world.root, { recursive: true, force: true });
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        fs.rmSync(world.root, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (attempt === 9) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   }
 });
 
@@ -301,6 +320,18 @@ describe.runIf(process.platform === 'win32')('Windows background worker reuse (r
     expect(t2.psCount).toBe(0);
     expect(t2.workerCount).toBe(0);
     expect(t2.bgOnlyCount).toBe(0);
+
+    // Missing trusted host session_id must fall back directly to single-shot --bg-only (0 workers).
+    const w3 = makeWorld('no-sid');
+    expect((await invoke(w3, { tool: 'codex' })).code).toBe(0);
+    expect((await invoke(w3, { tool: 'pi' })).code).toBe(0);
+    await waitUntil(() => {
+      const t3 = trace(w3);
+      return t3.bgOnlyCount === 2 && t3.procs.filter((p) => p.role === 'bg').every((p) => t3.exits.has(p.pid));
+    }, 15_000, '2 single-shot --bg-only runs exited without host session_id');
+    const t3 = trace(w3);
+    expect(t3.workerCount).toBe(0);
+    expect(t3.bgOnlyCount).toBe(2);
   }, 90_000);
 
   it('lets git worktree remove delete a linked worktree while a real worker process is idle', async () => {
