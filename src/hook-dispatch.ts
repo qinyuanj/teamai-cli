@@ -92,6 +92,7 @@ export type DispatchMode = 'all' | 'foreground' | 'background';
 export interface DispatchError {
   handlerName: string;
   error: Error;
+  timedOut?: boolean;
 }
 
 export interface DispatchResult {
@@ -179,13 +180,20 @@ export function mergeHookOutputs(outputs: string[]): string | null {
   return outputs[0];
 }
 
+class HandlerTimeoutError extends Error {
+  constructor(handlerName: string, ms: number) {
+    super(`Handler "${handlerName}" exceeded timeout of ${ms}ms`);
+    this.name = 'HandlerTimeoutError';
+  }
+}
+
 /**
  * Wrap a promise with a timeout. Rejects with a timeout error if not resolved in time.
  */
 function withTimeout<T>(promise: Promise<T>, ms: number, handlerName: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`Handler "${handlerName}" exceeded timeout of ${ms}ms`));
+      reject(new HandlerTimeoutError(handlerName, ms));
     }, ms);
 
     promise.then(
@@ -247,7 +255,7 @@ export function createDispatcher(config: DispatcherConfig): Dispatcher {
             (cause: unknown) => {
               // The message duplicates what hook-dispatch-cli already logs for a
               // failed handler; 'timeout' names the case that log cannot explain.
-              record(cause instanceof Error && /exceeded timeout/.test(cause.message) ? 'timeout' : 'failed');
+              record(cause instanceof HandlerTimeoutError ? 'timeout' : 'failed');
               throw cause;
             },
           );
@@ -279,10 +287,13 @@ export function createDispatcher(config: DispatcherConfig): Dispatcher {
         const handlerName = matched[i].handler.name;
 
         if (result.status === 'rejected') {
-          errors.push({
+          const entry: DispatchError = {
             handlerName,
             error: result.reason instanceof Error ? result.reason : new Error(String(result.reason)),
-          });
+          };
+
+          if (result.reason instanceof HandlerTimeoutError) entry.timedOut = true;
+          errors.push(entry);
         } else if (result.status === 'fulfilled' && result.value != null) {
           outputs.push({ reg: matched[i], value: result.value });
         }

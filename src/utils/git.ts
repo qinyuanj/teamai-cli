@@ -1808,6 +1808,12 @@ export interface RepoAnchors {
  */
 const anchorsByDir = new Map<string, RepoAnchors>();
 
+/** Drop process-lifetime git caches before a fresh pass in a reused background worker. */
+export function clearGitWorkerCaches(): void {
+  anchorsByDir.clear();
+  defaultBranchCache.clear();
+}
+
 export async function resolveAnchors(cwd?: string): Promise<RepoAnchors | null> {
   const dir = path.resolve(cwd ?? process.cwd());
   const known = anchorsByDir.get(dir);

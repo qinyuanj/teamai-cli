@@ -1508,13 +1508,15 @@ program
   .option('--matcher <matcher>', 'Hook matcher for PostToolUse (e.g. Skill, Bash)')
   .option('--copilot-global <source>', 'Internal: identify a Copilot user built-in to prevent duplicate project execution')
   .option('--bg-only', 'Internal: run only fire-and-forget background handlers (used by the detached child)')
+  .option('--bg-worker <dir>', 'Internal: run a reusable background worker loop over this queue directory')
+  .option('--bg-worker-id <id>', 'Internal: expected worker incarnation id for the queue directory')
   .option('--stdin-file <path>', 'Internal: read the hook payload from this file instead of STDIN')
   .option('--team-hooks', 'Run the team hooks of the project the hook\'s cwd belongs to (Codex when the project\'s .codex/hooks.json is not teamai\'s alone; CodeBuddy project gates; OpenCode, OMP, Pi, Kiro, Hermes and OpenClaw from their bridge)')
   .option('--team-hook-id <id>', 'Internal: CodeBuddy team hook id')
   .option('--team-hook-gate <encoded>', 'Internal: CodeBuddy project gate')
   .option('--team-hook-command <encoded>', 'Internal: CodeBuddy team hook command')
   .option('--team-hook-timeout <seconds>', 'Internal: CodeBuddy team hook timeout')
-  .action(async (event: string, hookArgs: string[], cmdOpts: { stdin?: boolean; tool?: string; matcher?: string; bgOnly?: boolean; copilotGlobal?: string; stdinFile?: string; teamHooks?: boolean; teamHookId?: string; teamHookGate?: string; teamHookCommand?: string; teamHookTimeout?: string }) => {
+  .action(async (event: string, hookArgs: string[], cmdOpts: { stdin?: boolean; tool?: string; matcher?: string; bgOnly?: boolean; bgWorker?: string; bgWorkerId?: string; copilotGlobal?: string; stdinFile?: string; teamHooks?: boolean; teamHookId?: string; teamHookGate?: string; teamHookCommand?: string; teamHookTimeout?: string }) => {
     const bgOnly = cmdOpts.bgOnly ?? false;
     const tool = cmdOpts.tool ?? 'claude';
 
@@ -1570,8 +1572,9 @@ program
     // the 4.5s foreground handler budget, so it never truncates legitimate work.
     // Session-start installs the current workspace before it returns, so its
     // net sits above that handler's 8s budget and still under the 10s cap.
-    // The detached `--bg-only` child is unref'd and not awaited by the host, so
-    // it is exempt and keeps its full budget to finish real syncs/downloads.
+    // Detached background processes (`--bg-only` children and `--bg-worker` loops)
+    // are unref'd and not awaited by the host, so they are exempt and keep their
+    // full budget to finish real syncs/downloads and idle exits.
     // A hook the fast path fell through from read its STDIN before this timer
     // started, bounded by the same 1s EOF deadline (utils/hook-stdin.ts).
     const HOOK_HARD_EXIT_MS = event === 'session-start' ? 9_000 : 7_000;
@@ -1579,7 +1582,7 @@ program
     // would stop the inline delivery mid-write; its handler bounds itself.
     let hardExit: NodeJS.Timeout | undefined;
 
-    if (!bgOnly && tool !== 'git') {
+    if (!bgOnly && !cmdOpts.bgWorker && tool !== 'git') {
       hardExit = setTimeout(() => process.exit(0), HOOK_HARD_EXIT_MS);
       hardExit.unref();
     }

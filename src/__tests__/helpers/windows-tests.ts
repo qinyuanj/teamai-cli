@@ -28,6 +28,7 @@ export const WINDOWS_TESTS = [
   'src/__tests__/hermes-config.test.ts',
   'src/__tests__/hermes-hooks.test.ts',
   'src/__tests__/home-normalize.test.ts',
+  'src/__tests__/hook-bg-worker.test.ts',
   'src/__tests__/hook-fast-path.test.ts',
   'src/__tests__/hook-folders.test.ts',
   'src/__tests__/hooks-golden.test.ts',

@@ -46,6 +46,21 @@ Other Git commands and tools may still need their own long-path configuration.
 If your Git configuration explicitly sets `core.longpaths=false`, some Git
 versions still require changing that setting to `true`.
 
+## Background work after a Codex or Pi tool call
+
+On Windows, Codex and Pi `PostToolUse` hooks hand their background work to a
+detached teamai worker process that stays alive between tool calls instead of
+starting a fresh Node process for every call. Foreground work and anything the
+hook prints to the agent are unchanged.
+
+Each worker belongs to one user, teamai installation, team scope, tool,
+session and working directory. While idle, it keeps its working directory in
+the system temp folder rather than a project checkout, so it does not block
+`git worktree remove`. It exits on its own after a few seconds with no work
+and the next tool call starts a new one. If a worker cannot start or does not
+pick up an event in time, that event falls back to the ordinary one-shot
+background process.
+
 ## If hooks still do not fire
 
 - **Git for Windows is missing.** Without it the dispatch commands degrade to a
