@@ -31,11 +31,13 @@ import { clearGitHookRepositoryEnv, GIT_HOOK_TOOL } from './git-hook.js';
 import { deriveDispatchSessionId } from './utils/session-id.js';
 import { claudeHookRunsInAnotherHost } from './claude-hook-host.js';
 import { claimCopilotHookEvent } from './copilot-hook-claim.js';
-import { launchedBy, LAUNCH_PAYLOAD_KEY, launchEnv, readLaunch, SESSION_RUN_PAYLOAD_KEY, sessionRun } from './launch-context.js';
+import { attemptMarker, EPHEMERAL_CONFIG_ENV, launchedBy, LAUNCH_PAYLOAD_KEY, launchEnv, readLaunch, SESSION_RUN_PAYLOAD_KEY, sessionRun } from './launch-context.js';
 import { isHttpEnrolled, recordLoginEnrolment } from './hook-fast-path.js';
 import { channelsOf, toolOf } from './tool-registry.js';
-import { readStdin, takeHandedOffHookStdin } from './utils/hook-stdin.js';
-import { isSelfMode } from './types.js';
+import { handOffHookStdin, readStdin, takeHandedOffHookStdin } from './utils/hook-stdin.js';
+import { isSelfMode, type LocalConfig } from './types.js';
+import { memberHome, usesInstallHome, withProcessHome } from '@teamai/shared/home';
+import { computeBgWorkerDir, readBgWorkerIdleTimeoutMs, runBgWorker, scopeIdentityOf, submitBackgroundToWorker, type BgWorkerEnvelope } from './hook-bg-worker.js';
 import { findGitBashWindows } from './bundled-runtime.js';
 
 export { claudeHookRunsInAnotherHost };
@@ -63,13 +65,103 @@ async function spawnBackground(
   await spawnPlainDetached(process.execPath, args, raw, cwd);
 }
 
+function canUseWindowsBgWorker(event: string, tool: string, matcher: string): boolean {
+  return process.platform === 'win32'
+    && event === 'post-tool-use'
+    && matcher === '*'
+    && channelsOf(tool).hooks.windowsBgReuse === true
+    && !usesInstallHome()
+    && !attemptMarker(process.env)
+    && !process.env[EPHEMERAL_CONFIG_ENV];
+}
+
+function workerDirFor(tool: string, stdin: HookStdin, localConfig: LocalConfig | null, cwd: string | undefined): string | null {
+  const sessionId = stdinString(stdin, 'session_id');
+  const entry = resolveCliEntry();
+
+  if (!sessionId || !cwd || !entry) return null;
+
+  try {
+    const realEntry = fs.realpathSync.native(entry);
+    const stat = fs.statSync(realEntry);
+
+    return computeBgWorkerDir({
+      scopeKey: scopeIdentityOf(localConfig),
+      tool,
+      sessionId,
+      cwd,
+      home: memberHome(),
+      installKey: realEntry + ':' + String(stat.size) + ':' + String(Math.trunc(stat.mtimeMs)),
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function spawnBgWorkerProcess(event: string, tool: string, dir: string, workerId: string): Promise<boolean> {
+  const args = [resolveCliEntry() ?? '', 'hook-dispatch', event, '--tool', tool, '--bg-worker', dir, '--bg-worker-id', workerId];
+
+  if (await trySpawnDetachedViaWmi(process.execPath, args, { cwd: os.tmpdir() })) return true;
+
+  return spawnPlainDetached(process.execPath, args, '', os.tmpdir());
+}
+
+async function scheduleBackground(
+  event: string,
+  tool: string,
+  matcher: string,
+  payload: string,
+  cwd: string | undefined,
+  stdin: HookStdin,
+  localConfig: LocalConfig | null,
+): Promise<void> {
+  if (canUseWindowsBgWorker(event, tool, matcher)) {
+    const dir = workerDirFor(tool, stdin, localConfig, cwd);
+
+    if (dir) {
+      try {
+        const outcome = await submitBackgroundToWorker(
+          { dir, event, tool, matcher, payload, home: memberHome() },
+          { spawnWorker: (workerId) => spawnBgWorkerProcess(event, tool, dir, workerId) },
+        );
+
+        if (outcome === 'worker') return;
+      } catch (error) {
+        log.debug(`hook-dispatch: background worker submission failed, using single-shot: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  await spawnBackground(event, tool, matcher, payload, cwd);
+}
+
+async function runWorkerEvent(envelope: BgWorkerEnvelope): Promise<void> {
+  const { clearAnchorsCache } = await import('./utils/git.js');
+
+  try {
+    await withProcessHome(envelope.home, async () => {
+      clearAnchorsCache();
+      handOffHookStdin(envelope.payload);
+      await runHookDispatch(envelope.event, envelope.tool, envelope.matcher, { bgOnly: true });
+    });
+  } finally {
+    takeHandedOffHookStdin();
+
+    try {
+      process.chdir(os.tmpdir());
+    } catch {
+      // The temp dir is always present, and an idle worker never pins a worktree cwd.
+    }
+  }
+}
+
 /** Hidden child (a separate process group on POSIX), awaiting the STDIN flush before exit. */
 async function spawnPlainDetached(
   command: string,
   args: string[],
   stdin: string,
   cwd?: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const child = spawn(command, args, {
       // DETACHED_PROCESS overrides CREATE_NO_WINDOW on Windows.
@@ -89,8 +181,11 @@ async function spawnPlainDetached(
       child.stdin.end(stdin, () => resolve());
     });
     child.unref();
+
+    return true;
   } catch {
     // Never let a spawn failure surface to the host — background work is best-effort.
+    return false;
   }
 }
 
@@ -449,7 +544,7 @@ async function runDispatch(
 export { deriveDispatchSessionId };
 
 /** The internal switches a detached child or its parent passes to a dispatch. */
-type HookDispatchOptions = { bgOnly?: boolean; copilotGlobal?: string; stdinFile?: string; hookArgs?: string[] };
+type HookDispatchOptions = { bgOnly?: boolean; bgWorker?: string; bgWorkerId?: string; copilotGlobal?: string; stdinFile?: string; hookArgs?: string[] };
 
 /**
  * Main CLI handler for hook-dispatch.
@@ -467,7 +562,7 @@ export async function hookDispatchCli(
 ): Promise<void> {
   // A detached child re-enters here to apply work the foreground hook saved.
   // This runs before STDIN is read, so neither handoff consumes the hook payload.
-  const applyFile = process.env.TEAMAI_LOCAL_AGENT_APPLY_FILE;
+  const applyFile = options.bgWorker ? undefined : process.env.TEAMAI_LOCAL_AGENT_APPLY_FILE;
 
   if (applyFile) {
     delete process.env.TEAMAI_LOCAL_AGENT_APPLY_FILE;
@@ -480,7 +575,7 @@ export async function hookDispatchCli(
     }
   }
 
-  const inventoryReport = process.env.TEAMAI_LOCAL_AGENT_INVENTORY_REPORT;
+  const inventoryReport = options.bgWorker ? undefined : process.env.TEAMAI_LOCAL_AGENT_INVENTORY_REPORT;
 
   if (inventoryReport) {
     delete process.env.TEAMAI_LOCAL_AGENT_INVENTORY_REPORT;
@@ -513,7 +608,7 @@ async function runHookDispatch(
   const launcher = launchedBy(process.env);
 
   if (launcher && launcher !== 'workflow') return;
-  const { bgOnly = false, stdinFile } = options;
+  const { bgOnly = false, bgWorker, bgWorkerId, stdinFile } = options;
   setStderrOnly(true);
 
   // A parent killed before its child starts leaves its payload behind, and no
@@ -536,6 +631,15 @@ async function runHookDispatch(
   }
 
   try {
+    if (bgWorker && bgWorkerId) {
+      await runBgWorker(
+        { dir: bgWorker, workerId: bgWorkerId, idleTimeoutMs: readBgWorkerIdleTimeoutMs(process.env) },
+        { runEvent: runWorkerEvent },
+      );
+
+      return;
+    }
+
     // Git sends no payload: its arguments and the checkout it runs in are the
     // payload. The detached child gets them back through the STDIN file.
     const raw = stdinFile ? readStdinFile(stdinFile)
@@ -715,7 +819,7 @@ async function runHookDispatch(
       // The background pass reads a workflow launch from the payload, never from its own environment, which a child
       // started through WMI does not inherit. Only this process's environment can set it (#1176); null says it has none.
       stdin[LAUNCH_PAYLOAD_KEY] = launchPayload();
-      settling = spawnBackground(event, tool, matcher, JSON.stringify(stdin), cwd);
+      settling = scheduleBackground(event, tool, matcher, JSON.stringify(stdin), cwd, stdin, localConfig);
     }
 
     // Grok fires an extra Stop when the session closes. Nothing is left to continue, the host waits at most

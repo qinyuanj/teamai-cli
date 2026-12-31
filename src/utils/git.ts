@@ -1808,6 +1808,11 @@ export interface RepoAnchors {
  */
 const anchorsByDir = new Map<string, RepoAnchors>();
 
+/** Drop remembered anchors before a fresh pass in a process that handles more than one hook event (a reused background worker). */
+export function clearAnchorsCache(): void {
+  anchorsByDir.clear();
+}
+
 export async function resolveAnchors(cwd?: string): Promise<RepoAnchors | null> {
   const dir = path.resolve(cwd ?? process.cwd());
   const known = anchorsByDir.get(dir);

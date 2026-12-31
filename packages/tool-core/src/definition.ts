@@ -321,6 +321,13 @@ export type HooksChannels = {
    * the workspace the session recorded (#1516, #2542).
    */
   readonly sendsOwnCwd?: true;
+  /**
+   * Whether Windows wildcard `post-tool-use` background handlers may share a
+   * short-lived detached worker across calls of one (user, install, scope, tool,
+   * session, cwd). Only for tools whose hook payload carries a stable session id
+   * and cwd and whose background handlers read context from that payload.
+   */
+  readonly windowsBgReuse?: true;
   /** The shell hook commands run through: the tool's own bundled one (`src/bundled-runtime.ts`), or the system's `/bin/sh`. */
   readonly shell: 'bundled' | 'system';
   /**

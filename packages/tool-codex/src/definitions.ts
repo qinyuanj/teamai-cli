@@ -37,6 +37,7 @@ export const tools = {
       shell: 'system',
       teamHooks: 'main-checkout',
       needsBundle: false,
+      windowsBgReuse: true,
       // `async` on a command handler is documented; the source at 0.148.0 to 0.167.0 runs it in the background
       // (codex-rs/hooks/src/engine/discovery.rs), and 0.134.0 to 0.147.0 skip such a handler. Run on 0.167.0 for
       // UserPromptSubmit and SessionStart; PostToolUse not run.

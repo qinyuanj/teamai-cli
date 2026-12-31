@@ -58,6 +58,24 @@ export function usesInstallHome(): boolean {
   return installHome !== undefined;
 }
 
+/** Run `run` with both HOME and USERPROFILE pointing at `home`, restoring the previous values afterwards. */
+export async function withProcessHome<T>(home: string, run: () => Promise<T>): Promise<T> {
+  const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+
+  try {
+    return await run();
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+
+    if (prevProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevProfile;
+  }
+}
+
 /** The home this process was started with: the member's, also after {@link useInstallHome}. Runs are found under it. */
 export function memberHome(): string {
   const home = process.env.HOME?.trim()
