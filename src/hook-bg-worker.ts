@@ -115,6 +115,7 @@ export interface BgWorkerRunRequest {
   readonly workerId: string;
   readonly idleTimeoutMs?: number;
   readonly passTimeoutMs?: number;
+  readonly deferTimeoutMs?: number;
   readonly pollMs?: number;
   readonly tmpTtlMs?: number;
   readonly abandonedPendingTtlMs?: number;
@@ -734,11 +735,20 @@ function oldestPendingEntry(p: Layout, retryAfter: ReadonlyMap<string, number>, 
   return bestName;
 }
 
+type StagedClaim = { readonly kind: 'claimed'; readonly name: string; readonly envelope: BgWorkerEnvelope; readonly file: string };
+
 type ClaimOutcome =
-  | { readonly kind: 'claimed'; readonly envelope: BgWorkerEnvelope; readonly file: string }
+  | StagedClaim
   | { readonly kind: 'skip' }
   | { readonly kind: 'retry-later' }
   | { readonly kind: 'lost-ownership' };
+
+type DeferredCommit = {
+  readonly claim: StagedClaim;
+  readonly firstDeferredAt: number;
+  nextAttemptAt: number;
+  delayMs: number;
+};
 
 function claimOnePending(p: Layout, generation: number, workerId: string, name: string): ClaimOutcome {
   if (!isActiveOwner(p, generation, workerId)) return { kind: 'lost-ownership' };
@@ -778,7 +788,7 @@ function claimOnePending(p: Layout, generation: number, workerId: string, name: 
     const file = path.join(p.inflight, name);
     fs.renameSync(pendingFile, file);
 
-    return { kind: 'claimed', envelope: parsed.data, file };
+    return { kind: 'claimed', name, envelope: parsed.data, file };
   } catch (error) {
     const code = errorCode(error);
 
@@ -799,25 +809,46 @@ function discardInvalidEnvelope(file: string): ClaimOutcome {
   return { kind: 'skip' };
 }
 
-function recoverInflight(p: Layout): void {
+function recoverInflightPass(
+  p: Layout,
+  skip: ReadonlyMap<string, DeferredCommit>,
+  retryAfter: Map<string, number>,
+  now: number,
+  cooldownMs: number,
+): number {
+  let moved = 0;
+
   for (const name of listEntries(p.inflight)) {
+    if (skip.has(name) || (retryAfter.get(name) ?? 0) > now) continue;
+
     try {
       fs.renameSync(path.join(p.inflight, name), path.join(p.pending, name));
+      retryAfter.delete(name);
+      moved++;
     } catch (error) {
-      log.debug(`hook-bg-worker: could not recover unstarted envelope ${name}: ${messageOf(error)}`);
+      if (errorCode(error) === 'ENOENT') {
+        retryAfter.delete(name);
+        continue;
+      }
+
+      log.debug(`hook-bg-worker: inflight recovery deferred (${errorCode(error) ?? messageOf(error)}) for ${name}`);
+      retryAfter.set(name, now + cooldownMs);
     }
   }
+
+  return moved;
 }
 
 async function runPassWithWatchdog(
-  claim: Extract<ClaimOutcome, { kind: 'claimed' }>,
+  claim: StagedClaim,
   passTimeoutMs: number,
   runEvent: BgWorkerRunDeps['runEvent'],
-): Promise<'ok' | 'handler-timeout' | 'pass-timeout'> {
+): Promise<'ok' | 'handler-timeout' | 'pass-timeout' | 'deferred'> {
   let timer: NodeJS.Timeout | undefined;
   let watchdogFired = false;
 
   let started = false;
+  let commitGone = false;
 
   const beginDispatch = (): boolean => {
     if (watchdogFired || started) return false;
@@ -829,7 +860,10 @@ async function runPassWithWatchdog(
 
       return true;
     } catch (error) {
-      log.debug(`hook-bg-worker: could not commit envelope: ${messageOf(error)}`);
+      const code = errorCode(error);
+      log.debug(`hook-bg-worker: could not commit envelope (${code ?? messageOf(error)}): ${claim.name}`);
+
+      if (code === 'ENOENT') commitGone = true;
 
       return false;
     }
@@ -854,7 +888,13 @@ async function runPassWithWatchdog(
   try {
     const result = await Promise.race([passPromise, watchdogPromise]);
 
-    return watchdogFired ? 'pass-timeout' : result;
+    if (watchdogFired) return 'pass-timeout';
+
+    if (result === 'handler-timeout') return 'handler-timeout';
+
+    if (started || commitGone) return 'ok';
+
+    return 'deferred';
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -870,6 +910,7 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
   const p = ensureLayout(request.dir);
   const idleTimeoutMs = request.idleTimeoutMs ?? IDLE_TIMEOUT_DEFAULT_MS;
   const passTimeoutMs = request.passTimeoutMs ?? BG_WORKER_PASS_TIMEOUT_MS;
+  const deferTimeoutMs = request.deferTimeoutMs ?? passTimeoutMs;
   const pollMs = request.pollMs ?? POLL_DEFAULT_MS;
   const tmpTtlMs = request.tmpTtlMs ?? TMP_TTL_MS;
   const abandonedPendingTtlMs = request.abandonedPendingTtlMs ?? ABANDONED_PENDING_TTL_MS;
@@ -895,8 +936,11 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
     return;
   }
 
+  const deferred = new Map<string, DeferredCommit>();
+  const inflightRetryAfter = new Map<string, number>();
+
   if (!isActiveOwner(p, generation, request.workerId)) return;
-  recoverInflight(p);
+  recoverInflightPass(p, deferred, inflightRetryAfter, Date.now(), 100);
   const bootNow = Date.now();
   sweepPriorGenerations(p, generation);
   sweepTmp(p.tmp, bootNow, tmpTtlMs);
@@ -913,12 +957,34 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
   }
 
   let terminatedOnTimeout = false;
+  let lastActivity = Date.now();
+  let lastMaintenance = lastActivity;
+  const retryAfter = new Map<string, number>();
+
+  const runStagedPass = async (claim: StagedClaim): Promise<'ok' | 'deferred' | 'terminated'> => {
+    const outcome = await runPassWithWatchdog(claim, passTimeoutMs, deps.runEvent);
+
+    if (outcome === 'pass-timeout' || outcome === 'handler-timeout') {
+      // Uncancelled async work may still touch process-global HOME/cwd/stdin: stop this generation and exit.
+      terminatedOnTimeout = true;
+      writeStopMarker(p, generation, request.workerId, outcome);
+      deps.onTerminate?.(outcome);
+
+      return 'terminated';
+    }
+
+    try {
+      process.chdir(os.tmpdir());
+    } catch {
+      // Keep idle cwd out of project checkouts.
+    }
+
+    lastActivity = Date.now();
+
+    return outcome;
+  };
 
   try {
-    let lastActivity = Date.now();
-    let lastMaintenance = Date.now();
-    const retryAfter = new Map<string, number>();
-
     for (;;) {
       if (!isActiveOwner(p, generation, request.workerId)) {
         if (!fs.existsSync(stopPath(p, generation))) writeStopMarker(p, generation, request.workerId, 'superseded');
@@ -926,7 +992,48 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
         return;
       }
 
-      const nextName = oldestPendingEntry(p, retryAfter, Date.now());
+      const now = Date.now();
+      let dueName: string | undefined;
+
+      for (const [name, entry] of deferred) {
+        if (entry.nextAttemptAt <= now) {
+          dueName = name;
+          break;
+        }
+      }
+
+      if (dueName !== undefined) {
+        const entry = deferred.get(dueName);
+
+        if (entry) {
+          const passOutcome = await runStagedPass(entry.claim);
+
+          if (passOutcome === 'terminated') return;
+
+          if (passOutcome === 'ok') {
+            deferred.delete(dueName);
+            retryAfter.delete(dueName);
+            inflightRetryAfter.delete(dueName);
+
+            continue;
+          }
+
+          const t = Date.now();
+
+          if (t - entry.firstDeferredAt >= deferTimeoutMs) {
+            writeStopMarker(p, generation, request.workerId, 'pass-timeout');
+
+            return;
+          }
+
+          entry.nextAttemptAt = t + entry.delayMs;
+          entry.delayMs = Math.min(200, entry.delayMs * 2);
+
+          continue;
+        }
+      }
+
+      const nextName = oldestPendingEntry(p, retryAfter, now);
 
       if (nextName !== null) {
         const claim = claimOnePending(p, generation, request.workerId, nextName);
@@ -948,37 +1055,34 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
         }
 
         retryAfter.delete(nextName);
-        const passOutcome = await runPassWithWatchdog(claim, passTimeoutMs, deps.runEvent);
+        const passOutcome = await runStagedPass(claim);
 
-        if (passOutcome === 'pass-timeout' || passOutcome === 'handler-timeout') {
-          // Uncancelled async work may still touch process-global HOME/cwd/stdin: stop this generation and exit.
-          terminatedOnTimeout = true;
-          writeStopMarker(p, generation, request.workerId, passOutcome);
-          deps.onTerminate?.(passOutcome);
+        if (passOutcome === 'terminated') return;
 
-          return;
+        if (passOutcome === 'deferred') {
+          deferred.set(claim.name, {
+            claim,
+            firstDeferredAt: Date.now(),
+            nextAttemptAt: Date.now() + 25,
+            delayMs: 25,
+          });
         }
 
-        try {
-          process.chdir(os.tmpdir());
-        } catch {
-          // Keep idle cwd out of project checkouts.
-        }
-
-        lastActivity = Date.now();
         continue;
       }
 
-      const now = Date.now();
+      if (recoverInflightPass(p, deferred, inflightRetryAfter, now, 100) > 0) continue;
 
       if (now - lastMaintenance >= 30_000) {
         lastMaintenance = now;
         sweepExpiredFiles(p.pending, now, abandonedPendingTtlMs);
 
         for (const name of retryAfter.keys()) if (!fs.existsSync(path.join(p.pending, name))) retryAfter.delete(name);
+
+        for (const name of inflightRetryAfter.keys()) if (!fs.existsSync(path.join(p.inflight, name))) inflightRetryAfter.delete(name);
       }
 
-      if (Date.now() - lastActivity >= idleTimeoutMs) {
+      if (deferred.size === 0 && Date.now() - lastActivity >= idleTimeoutMs) {
         writeStopMarker(p, generation, request.workerId, 'idle');
 
         // Stop immediately without touching pending/ again; racing submitters elect the next generation.

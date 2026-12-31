@@ -572,13 +572,14 @@ describe('background worker state machine fault injection', () => {
   function startLoop(
     workerId: string,
     runEvent: (e: Envelope) => Promise<'ok' | 'tainted' | void>,
-    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
+    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; deferTimeoutMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
   ) {
     const p = runBgWorker({
       dir: extra.dir ?? dir,
       workerId,
       idleTimeoutMs: extra.idleTimeoutMs ?? 200,
       passTimeoutMs: extra.passTimeoutMs ?? 5_000,
+      deferTimeoutMs: extra.deferTimeoutMs,
       pollMs: 10,
       sweepBaseDir: extra.sweepBaseDir,
       abandonedPendingTtlMs: extra.abandonedPendingTtlMs,
@@ -904,6 +905,165 @@ describe('background worker state machine fault injection', () => {
     )).toBe('worker');
     expect(seen.sort()).toEqual(['new', 'restore']);
     expect(fs.readdirSync(path.join(dir, 'inflight'))).toEqual([]);
+  });
+
+  it('retries a locked inflight commit without blocking healthy events and runs it once after unlock', async () => {
+    seedTicket(dir, 1, 'w-commit');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    let lockA = true;
+    let captureA = true;
+    let targetA = '';
+    const origRename = fs.renameSync;
+    const origUnlink = fs.unlinkSync;
+
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (captureA && path.resolve(path.dirname(String(from))) === path.resolve(pendingDir) && path.resolve(path.dirname(String(to))) === path.resolve(inflightDir)) {
+        captureA = false;
+        targetA = String(to);
+      }
+
+      return origRename(from, to);
+    });
+
+    vi.spyOn(fs, 'unlinkSync').mockImplementation((target) => {
+      if (lockA && targetA !== '' && path.resolve(String(target)) === path.resolve(targetA)) {
+        throw Object.assign(new Error('locked by scanner'), { code: 'EPERM' });
+      }
+
+      return origUnlink(target);
+    });
+
+    const seen: string[] = [];
+    void startLoop('w-commit', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 5_000 });
+
+    const submit = (tag: string) => submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: tag, home: os.tmpdir() },
+      { spawnWorker: async () => true, ackTimeoutMs: 2_000 },
+    );
+
+    expect(await submit('staged-a')).toBe('worker');
+    await waitUntil(() => targetA !== '' && fs.existsSync(targetA), 2_000, 'A staged in inflight');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(await submit('normal-b')).toBe('worker');
+    await waitUntil(() => seen.includes('normal-b'), 2_000, 'healthy event B runs while A commit unlink is EPERM-locked');
+    expect(seen).not.toContain('staged-a');
+    expect(fs.existsSync(targetA)).toBe(true);
+
+    lockA = false;
+    await waitUntil(() => seen.includes('staged-a'), 3_000, 'staged event A runs once after inflight lock release');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    expect(seen.filter((x) => x === 'staged-a')).toHaveLength(1);
+    expect(seen.filter((x) => x === 'normal-b')).toHaveLength(1);
+    expect(fs.readdirSync(inflightDir)).toEqual([]);
+    expect(fs.readdirSync(pendingDir)).toEqual([]);
+  });
+
+  it('hands off a persistently locked staged commit after bounded deferral without replaying committed work', async () => {
+    seedTicket(dir, 1, 'w-bounded');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    let lockA = true;
+    let captureA = true;
+    let targetA = '';
+    const origRename = fs.renameSync;
+    const origUnlink = fs.unlinkSync;
+
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (captureA && path.resolve(path.dirname(String(from))) === path.resolve(pendingDir) && path.resolve(path.dirname(String(to))) === path.resolve(inflightDir)) {
+        captureA = false;
+        targetA = String(to);
+      }
+
+      return origRename(from, to);
+    });
+
+    vi.spyOn(fs, 'unlinkSync').mockImplementation((target) => {
+      if (lockA && targetA !== '' && path.resolve(String(target)) === path.resolve(targetA)) {
+        throw Object.assign(new Error('persistent lock'), { code: 'EPERM' });
+      }
+
+      return origUnlink(target);
+    });
+
+    const seen: string[] = [];
+    const firstLoop = startLoop('w-bounded', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 5_000, deferTimeoutMs: 350 });
+
+    const submit = (tag: string) => submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: tag, home: os.tmpdir() },
+      { spawnWorker: async () => true, ackTimeoutMs: 2_000 },
+    );
+
+    const tStuckStart = Date.now();
+    expect(await submit('stuck-a')).toBe('worker');
+    await waitUntil(() => targetA !== '' && fs.existsSync(targetA), 2_000);
+    expect(await submit('ok-b')).toBe('worker');
+    await waitUntil(() => seen.includes('ok-b'), 2_000, 'healthy event B runs while A is persistently locked');
+    await firstLoop;
+
+    expect(Date.now() - tStuckStart).toBeLessThan(2_500);
+    expect(inspectLatestGeneration(dir)?.generation).toBe(1);
+    expect(inspectLatestGeneration(dir)?.stop?.reason).toBe('pass-timeout');
+    expect(seen).not.toContain('stuck-a');
+    expect(fs.readdirSync(inflightDir)).toEqual([path.basename(targetA)]);
+
+    lockA = false;
+    seedTicket(dir, 2, 'w-next');
+    void startLoop('w-next', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 5_000 });
+
+    await waitUntil(() => seen.includes('stuck-a'), 4_000, 'successor recovers and runs A once');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    expect(seen.filter((x) => x === 'stuck-a')).toHaveLength(1);
+    expect(seen.filter((x) => x === 'ok-b')).toHaveLength(1);
+    expect(fs.readdirSync(inflightDir)).toEqual([]);
+    expect(fs.readdirSync(pendingDir)).toEqual([]);
+  });
+
+  it('retries recoverInflight rename EPERM until unlocked without blocking normal events', async () => {
+    seedTicket(dir, 1, 'w-dead');
+    seedReady(dir, 1, 'w-dead', deadPid());
+    seedTicket(dir, 2, 'w-recover');
+    const inflightDir = path.join(dir, 'inflight');
+    const pendingDir = path.join(dir, 'pending');
+    const idC = crypto.randomUUID();
+    const orphanFile = path.join(inflightDir, idC + '.json');
+    fs.writeFileSync(orphanFile, JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: idC, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'orphan-c', home: os.tmpdir(), submittedAt: Date.now(),
+    }));
+
+    let lockRename = true;
+    const origRename = fs.renameSync;
+
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (lockRename && path.resolve(String(from)) === path.resolve(orphanFile) && path.resolve(path.dirname(String(to))) === path.resolve(pendingDir)) {
+        throw Object.assign(new Error('rename locked'), { code: 'EPERM' });
+      }
+
+      return origRename(from, to);
+    });
+
+    const seen: string[] = [];
+    void startLoop('w-recover', async (envelope) => { seen.push(envelope.payload); }, { idleTimeoutMs: 5_000 });
+
+    expect(await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'healthy-d', home: os.tmpdir() },
+      { spawnWorker: async () => true, ackTimeoutMs: 2_000 },
+    )).toBe('worker');
+    await waitUntil(() => seen.includes('healthy-d'), 2_000, 'healthy event D runs while orphan inflight rename is EPERM-locked');
+    expect(fs.existsSync(orphanFile)).toBe(true);
+    expect(seen).not.toContain('orphan-c');
+
+    lockRename = false;
+    await waitUntil(() => seen.includes('orphan-c'), 3_000, 'orphan inflight payload is recovered and runs once after rename unlocks');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    expect(seen.filter((x) => x === 'orphan-c')).toHaveLength(1);
+    expect(seen.filter((x) => x === 'healthy-d')).toHaveLength(1);
+    expect(fs.readdirSync(inflightDir)).toEqual([]);
+    expect(fs.readdirSync(pendingDir)).toEqual([]);
   });
 
   it('never loses an envelope submitted around the idle-exit boundary', async () => {
