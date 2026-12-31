@@ -8,7 +8,7 @@ import { readRegularFileSync } from '@teamai/shared/regular-file';
 import { signalPid } from '@teamai/shared/process-group';
 import type { LocalConfig } from './types.js';
 
-export const BG_WORKER_PROTOCOL = 2;
+export const BG_WORKER_PROTOCOL = 3;
 
 const IDLE_TIMEOUT_DEFAULT_MS = 4_000;
 const IDLE_ENV = 'TEAMAI_BG_WORKER_IDLE_MS';
@@ -22,18 +22,16 @@ export const BG_WORKER_MAX_ENVELOPE_BYTES = 1_048_576;
 export const BG_WORKER_MAX_PENDING_ITEMS = 64;
 
 const STARTER_TIMEOUT_DEFAULT_MS = 8_000;
-const HEARTBEAT_DEFAULT_MS = 1_000;
 const DEAD_STARTER_GRACE_MS = 300;
 const TMP_TTL_MS = 60_000;
 const ABANDONED_PENDING_TTL_MS = 10 * 60 * 1_000;
-const ABANDONED_DIR_TTL_MS = 60 * 60 * 1_000;
 const POLL_DEFAULT_MS = 20;
 const WITHDRAW_RETRIES = 3;
 const WITHDRAW_RETRY_DELAY_MS = 15;
 
 const ENTRY_NAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
 const TICKET_NAME_RE = /^gen-(\d+)\.ticket\.json$/;
-const GEN_FILE_RE = /^gen-(\d+)\.(?:ticket|ready|hb|stop)\.json$/;
+const GEN_FILE_RE = /^gen-(\d+)\.(?:ticket|decision|stop)\.json$/;
 
 const GenerationTicketSchema = z.object({
   protocol: z.literal(BG_WORKER_PROTOCOL),
@@ -47,6 +45,7 @@ const GenerationTicketSchema = z.object({
 export type GenerationTicket = z.infer<typeof GenerationTicketSchema>;
 
 const GenerationReadySchema = z.object({
+  action: z.literal('ready'),
   protocol: z.literal(BG_WORKER_PROTOCOL),
   generation: z.number().int().positive(),
   workerId: z.string().min(1),
@@ -56,15 +55,12 @@ const GenerationReadySchema = z.object({
 
 export type GenerationReady = z.infer<typeof GenerationReadySchema>;
 
-const GenerationHeartbeatSchema = z.object({
-  protocol: z.literal(BG_WORKER_PROTOCOL),
-  generation: z.number().int().positive(),
-  workerId: z.string().min(1),
-  workerPid: z.number().int().positive(),
-  updatedAt: z.number(),
-});
+const GenerationDecisionSchema = z.discriminatedUnion('action', [
+  GenerationReadySchema,
+  GenerationTicketSchema.pick({ protocol: true, generation: true, workerId: true }).extend({ action: z.literal('revoked') }),
+]);
 
-export type GenerationHeartbeat = z.infer<typeof GenerationHeartbeatSchema>;
+type GenerationDecision = z.infer<typeof GenerationDecisionSchema>;
 
 export type BgWorkerStopReason = 'idle' | 'spawn-failed' | 'superseded' | 'handler-timeout' | 'pass-timeout';
 
@@ -106,6 +102,7 @@ export interface BgWorkerSubmitRequest {
 
 export interface BgWorkerSubmitDeps {
   readonly spawnWorker: (workerId: string, remainingMs: number) => Promise<boolean>;
+  readonly isWorkerGone?: (pid: number) => boolean;
   readonly ackTimeoutMs?: number;
   readonly starterTimeoutMs?: number;
   readonly pollMs?: number;
@@ -119,17 +116,15 @@ export interface BgWorkerRunRequest {
   readonly idleTimeoutMs?: number;
   readonly passTimeoutMs?: number;
   readonly pollMs?: number;
-  readonly heartbeatMs?: number;
   readonly tmpTtlMs?: number;
   readonly abandonedPendingTtlMs?: number;
-  readonly abandonedDirTtlMs?: number;
   readonly sweepBaseDir?: string;
 }
 
 export type BgWorkerEventOutcome = 'ok' | 'tainted' | void;
 
 export interface BgWorkerRunDeps {
-  readonly runEvent: (envelope: BgWorkerEnvelope) => Promise<BgWorkerEventOutcome>;
+  readonly runEvent: (envelope: BgWorkerEnvelope, beginDispatch: () => boolean) => Promise<BgWorkerEventOutcome>;
   readonly onTerminate?: (reason: BgWorkerTerminateReason) => void;
 }
 
@@ -137,6 +132,7 @@ export interface LatestGenerationSnapshot {
   readonly generation: number;
   readonly ticket: GenerationTicket | null;
   readonly ready: GenerationReady | null;
+  readonly decision: GenerationDecision | null;
   readonly stop: GenerationStop | null;
 }
 
@@ -179,6 +175,7 @@ function pathsFor(dir: string) {
   return {
     dir,
     pending: path.join(dir, 'pending'),
+    inflight: path.join(dir, 'inflight'),
     tmp: path.join(dir, 'tmp'),
   };
 }
@@ -189,12 +186,8 @@ function ticketPath(p: Layout, gen: number): string {
   return path.join(p.dir, `gen-${gen}.ticket.json`);
 }
 
-function readyPath(p: Layout, gen: number): string {
-  return path.join(p.dir, `gen-${gen}.ready.json`);
-}
-
-function hbPath(p: Layout, gen: number): string {
-  return path.join(p.dir, `gen-${gen}.hb.json`);
+function decisionPath(p: Layout, gen: number): string {
+  return path.join(p.dir, `gen-${gen}.decision.json`);
 }
 
 function stopPath(p: Layout, gen: number): string {
@@ -205,7 +198,7 @@ function ensureLayout(dir: string): Layout {
   const p = pathsFor(dir);
   fs.mkdirSync(p.dir, { recursive: true, mode: 0o700 });
 
-  for (const sub of [p.pending, p.tmp]) {
+  for (const sub of [p.pending, p.inflight, p.tmp]) {
     fs.mkdirSync(sub, { recursive: true, mode: 0o700 });
   }
 
@@ -230,7 +223,7 @@ function readJsonWithSchema<T>(file: string, schema: z.ZodType<T>): T | null {
   }
 }
 
-type GenerationRecord = GenerationTicket | GenerationReady | GenerationHeartbeat | GenerationStop;
+type GenerationRecord = GenerationStop;
 
 function writeJsonAtomic(p: Layout, target: string, value: GenerationRecord): void {
   const tmp = path.join(p.tmp, `w-${randomUUID()}.json`);
@@ -250,7 +243,7 @@ function writeJsonAtomic(p: Layout, target: string, value: GenerationRecord): vo
 }
 
 /** Publish an immutable file without replacing an existing one; returns false on EEXIST. */
-function publishImmutableJson(p: Layout, target: string, value: GenerationTicket): boolean {
+function publishImmutableJson(p: Layout, target: string, value: GenerationTicket | GenerationDecision): boolean {
   const tmp = path.join(p.tmp, `t-${randomUUID()}.json`);
   fs.writeFileSync(tmp, JSON.stringify(value), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
 
@@ -304,10 +297,13 @@ export function inspectLatestGeneration(dir: string): LatestGenerationSnapshot |
 
   if (generation === 0) return null;
 
+  const decision = readJsonWithSchema(decisionPath(p, generation), GenerationDecisionSchema);
+
   return {
     generation,
     ticket: readJsonWithSchema(ticketPath(p, generation), GenerationTicketSchema),
-    ready: readJsonWithSchema(readyPath(p, generation), GenerationReadySchema),
+    decision,
+    ready: decision?.action === 'ready' ? decision : null,
     stop: readJsonWithSchema(stopPath(p, generation), GenerationStopSchema),
   };
 }
@@ -332,21 +328,30 @@ function findGenerationForWorker(p: Layout, workerId: string): number | null {
   return matched > 0 ? matched : null;
 }
 
-function needsElection(latest: LatestGenerationSnapshot | null, now: number): boolean {
-  if (!latest) return true;
+function workerIsGone(pid: number): boolean {
+  return signalPid(pid, 0) === 'gone';
+}
 
-  if (latest.stop) return true;
+function needsElection(latest: LatestGenerationSnapshot | null, now: number, isGone = workerIsGone): boolean {
+  if (!latest || latest.decision?.action === 'revoked') return true;
 
   if (latest.ready) {
-    // Never preempt a live worker because a legitimate handler is still running.
-    return signalPid(latest.ready.workerPid, 0) === 'gone';
+    return latest.stop?.reason === 'idle' || latest.stop?.reason === 'superseded' || isGone(latest.ready.workerPid);
   }
 
-  if (!latest.ticket) return true;
+  if (!latest.ticket) return false;
 
   if (now >= latest.ticket.starterDeadlineAt) return true;
 
-  return signalPid(latest.ticket.starterPid, 0) === 'gone' && now - latest.ticket.createdAt > DEAD_STARTER_GRACE_MS;
+  return isGone(latest.ticket.starterPid) && now - latest.ticket.createdAt > DEAD_STARTER_GRACE_MS;
+}
+
+function revokeUnstartedGeneration(p: Layout, ticket: GenerationTicket): boolean {
+  const { generation, workerId } = ticket;
+  const file = decisionPath(p, generation);
+
+  return publishImmutableJson(p, file, { action: 'revoked', protocol: BG_WORKER_PROTOCOL, generation, workerId })
+    || readJsonWithSchema(file, GenerationDecisionSchema)?.action === 'revoked';
 }
 
 function writeStopMarker(p: Layout, generation: number, workerId: string, reason: BgWorkerStopReason): void {
@@ -409,10 +414,20 @@ export function computeBgWorkerDir(identity: BgWorkerScopeIdentity, baseDir = bg
   const canonicalCwd = safeRealpath(identity.cwd);
 
   if (!canonicalCwd) return null;
-  const parts = [os.userInfo().username, identity.installKey, identity.scopeKey, identity.tool, identity.sessionId, canonicalCwd];
+  const parts = [os.userInfo().username, identity.installKey, identity.scopeKey, identity.tool, identity.sessionId, canonicalCwd, safeRealpath(identity.home) ?? path.resolve(identity.home)];
   const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
 
   return path.join(baseDir, key);
+}
+
+function pendingDisappeared(file: string): boolean {
+  try {
+    fs.lstatSync(file);
+  } catch (error) {
+    return errorCode(error) === 'ENOENT';
+  }
+
+  return false;
 }
 
 type WithdrawResult = 'withdrawn' | 'already-consumed' | 'unknown';
@@ -479,6 +494,7 @@ async function tryElectGeneration(
 
   if (ok) return 'started';
 
+  if (!revokeUnstartedGeneration(p, ticket)) return 'started';
   writeStopMarker(p, nextGen, workerId, 'spawn-failed');
 
   return 'spawn-failed';
@@ -553,15 +569,17 @@ export async function submitBackgroundToWorker(
   const deadline = Date.now() + ackTimeoutMs;
 
   try {
-    for (;;) {
-      if (!fs.existsSync(pendingFile)) return 'worker';
+    // Concurrent publishers can pass the first count together. Recheck after commit and arbitrate any overflow via withdrawal.
+    while (listEntries(p.pending).length <= maxPending) {
+      if (pendingDisappeared(pendingFile)) return 'worker';
       const now = Date.now();
       const remaining = deadline - now;
 
       if (remaining <= 0) break;
       const latest = inspectLatestGeneration(p.dir);
 
-      if (needsElection(latest, now)) {
+      if (needsElection(latest, now, deps.isWorkerGone)
+        && (!latest?.ticket || latest.ready || revokeUnstartedGeneration(p, latest.ticket))) {
         const nextGen = (latest?.generation ?? 0) + 1;
         const result = await tryElectGeneration(p, nextGen, deps.spawnWorker, starterTimeoutMs, remaining);
 
@@ -577,7 +595,6 @@ export async function submitBackgroundToWorker(
     log.debug(`hook-bg-worker: post-publish coordination error: ${messageOf(error)}`);
   }
 
-  if (!fs.existsSync(pendingFile)) return 'worker';
   const withdrawn = await withdrawPending(p, dispatchId);
 
   if (withdrawn === 'withdrawn') return 'fallback';
@@ -635,21 +652,12 @@ function sweepPriorGenerations(p: Layout, keepFromGen: number): void {
   }
 }
 
-function removeIfEmpty(dir: string): void {
-  try {
-    if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
-  } catch {
-    // Not empty or already gone.
-  }
-}
-
 function sweepSiblingWorkerDirs(
   baseDir: string,
   selfName: string,
   now: number,
   tmpTtlMs: number,
   abandonedPendingTtlMs: number,
-  abandonedDirTtlMs: number,
 ): void {
   let entries: fs.Dirent[];
 
@@ -663,52 +671,48 @@ function sweepSiblingWorkerDirs(
     if (entry.name === selfName || entry.isSymbolicLink() || !entry.isDirectory()) continue;
     const siblingDir = path.join(baseDir, entry.name);
     const sibling = pathsFor(siblingDir);
-    sweepTmp(sibling.tmp, now, tmpTtlMs);
+
+    try {
+      const tmp = fs.lstatSync(sibling.tmp);
+
+      if (tmp.isDirectory() && !tmp.isSymbolicLink()) sweepTmp(sibling.tmp, now, tmpTtlMs);
+    } catch {
+      // Directory already gone.
+    }
 
     const latest = inspectLatestGeneration(siblingDir);
 
     if (!needsElection(latest, now)) continue;
 
-    for (const name of listEntries(sibling.pending)) {
-      const full = path.join(sibling.pending, name);
-
-      try {
-        const stat = fs.lstatSync(full);
-
-        if (!stat.isSymbolicLink() && now - stat.mtimeMs >= abandonedPendingTtlMs) {
-          fs.rmSync(full, { force: true });
-        }
-      } catch {
-        // Already removed.
-      }
-    }
-
-    try {
-      for (const name of fs.readdirSync(siblingDir)) {
-        if (!GEN_FILE_RE.test(name)) continue;
-        const full = path.join(siblingDir, name);
-        const stat = fs.lstatSync(full);
-
-        if (!stat.isSymbolicLink() && now - stat.mtimeMs >= abandonedDirTtlMs) {
-          fs.rmSync(full, { force: true });
-        }
-      }
-
-      const dirStat = fs.lstatSync(siblingDir);
-
-      if (!dirStat.isSymbolicLink() && now - dirStat.mtimeMs >= abandonedDirTtlMs) {
-        removeIfEmpty(sibling.pending);
-        removeIfEmpty(sibling.tmp);
-        removeIfEmpty(siblingDir);
-      }
-    } catch {
-      // Sibling disappeared concurrently.
+    for (const folder of [sibling.pending, sibling.inflight]) {
+      sweepExpiredFiles(folder, now, abandonedPendingTtlMs);
     }
   }
 }
 
-function oldestPendingEntry(p: Layout): string | null {
-  const names = listEntries(p.pending);
+function sweepExpiredFiles(folder: string, now: number, ttlMs: number): void {
+  try {
+    const info = fs.lstatSync(folder);
+
+    if (!info.isDirectory() || info.isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+
+  for (const name of listEntries(folder)) {
+    try {
+      const file = path.join(folder, name);
+      const stat = fs.lstatSync(file);
+
+      if (stat.isFile() && now - stat.mtimeMs >= ttlMs) fs.unlinkSync(file);
+    } catch {
+      // Removed concurrently or still locked.
+    }
+  }
+}
+
+function oldestPendingEntry(p: Layout, retryAfter: ReadonlyMap<string, number>, now: number): string | null {
+  const names = listEntries(p.pending).filter((name) => (retryAfter.get(name) ?? 0) <= now);
 
   if (names.length === 0) return null;
   let bestName: string | null = null;
@@ -731,7 +735,7 @@ function oldestPendingEntry(p: Layout): string | null {
 }
 
 type ClaimOutcome =
-  | { readonly kind: 'claimed'; readonly envelope: BgWorkerEnvelope }
+  | { readonly kind: 'claimed'; readonly envelope: BgWorkerEnvelope; readonly file: string }
   | { readonly kind: 'skip' }
   | { readonly kind: 'retry-later' }
   | { readonly kind: 'lost-ownership' };
@@ -747,7 +751,7 @@ function claimOnePending(p: Layout, generation: number, workerId: string, name: 
     if (errorCode(error) === 'ENOENT') return { kind: 'skip' };
     log.debug(`hook-bg-worker: unreadable envelope ${name}: ${messageOf(error)}`);
 
-    return { kind: 'skip' };
+    return { kind: 'retry-later' };
   }
 
   let parsedJson: unknown;
@@ -756,27 +760,25 @@ function claimOnePending(p: Layout, generation: number, workerId: string, name: 
     parsedJson = JSON.parse(raw);
   } catch {
     log.debug(`hook-bg-worker: dropping malformed envelope ${name}`);
-    fs.rmSync(pendingFile, { force: true });
 
-    return { kind: 'skip' };
+    return discardInvalidEnvelope(pendingFile);
   }
 
   const parsed = BgWorkerEnvelopeSchema.safeParse(parsedJson);
 
   if (!parsed.success || `${parsed.data.dispatchId}.json` !== name) {
     log.debug(`hook-bg-worker: dropping invalid envelope ${name}`);
-    fs.rmSync(pendingFile, { force: true });
 
-    return { kind: 'skip' };
+    return discardInvalidEnvelope(pendingFile);
   }
 
   if (!isActiveOwner(p, generation, workerId)) return { kind: 'lost-ownership' };
 
   try {
-    // Atomic unlink is simultaneously ACK to foreground and sole irrevocable execution right.
-    fs.unlinkSync(pendingFile);
+    const file = path.join(p.inflight, name);
+    fs.renameSync(pendingFile, file);
 
-    return { kind: 'claimed', envelope: parsed.data };
+    return { kind: 'claimed', envelope: parsed.data, file };
   } catch (error) {
     const code = errorCode(error);
 
@@ -787,16 +789,54 @@ function claimOnePending(p: Layout, generation: number, workerId: string, name: 
   }
 }
 
+function discardInvalidEnvelope(file: string): ClaimOutcome {
+  try {
+    fs.unlinkSync(file);
+  } catch (error) {
+    if (errorCode(error) !== 'ENOENT') return { kind: 'retry-later' };
+  }
+
+  return { kind: 'skip' };
+}
+
+function recoverInflight(p: Layout): void {
+  for (const name of listEntries(p.inflight)) {
+    try {
+      fs.renameSync(path.join(p.inflight, name), path.join(p.pending, name));
+    } catch (error) {
+      log.debug(`hook-bg-worker: could not recover unstarted envelope ${name}: ${messageOf(error)}`);
+    }
+  }
+}
+
 async function runPassWithWatchdog(
-  envelope: BgWorkerEnvelope,
+  claim: Extract<ClaimOutcome, { kind: 'claimed' }>,
   passTimeoutMs: number,
-  runEvent: (envelope: BgWorkerEnvelope) => Promise<BgWorkerEventOutcome>,
+  runEvent: BgWorkerRunDeps['runEvent'],
 ): Promise<'ok' | 'handler-timeout' | 'pass-timeout'> {
   let timer: NodeJS.Timeout | undefined;
   let watchdogFired = false;
 
+  let started = false;
+
+  const beginDispatch = (): boolean => {
+    if (watchdogFired || started) return false;
+
+    // Keep the payload through scope setup and commit execution just before handler side effects.
+    try {
+      fs.unlinkSync(claim.file);
+      started = true;
+
+      return true;
+    } catch (error) {
+      log.debug(`hook-bg-worker: could not commit envelope: ${messageOf(error)}`);
+
+      return false;
+    }
+  };
+
   const passPromise = Promise.resolve()
-    .then(() => runEvent(envelope))
+    .then(() => runEvent(claim.envelope, beginDispatch))
     .then((outcome): 'ok' | 'handler-timeout' => (outcome === 'tainted' ? 'handler-timeout' : 'ok'))
     .catch((error): 'ok' => {
       log.debug(`hook-bg-worker: envelope pass failed: ${messageOf(error)}`);
@@ -831,16 +871,15 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
   const idleTimeoutMs = request.idleTimeoutMs ?? IDLE_TIMEOUT_DEFAULT_MS;
   const passTimeoutMs = request.passTimeoutMs ?? BG_WORKER_PASS_TIMEOUT_MS;
   const pollMs = request.pollMs ?? POLL_DEFAULT_MS;
-  const heartbeatMs = request.heartbeatMs ?? HEARTBEAT_DEFAULT_MS;
   const tmpTtlMs = request.tmpTtlMs ?? TMP_TTL_MS;
   const abandonedPendingTtlMs = request.abandonedPendingTtlMs ?? ABANDONED_PENDING_TTL_MS;
-  const abandonedDirTtlMs = request.abandonedDirTtlMs ?? ABANDONED_DIR_TTL_MS;
 
   const generation = findGenerationForWorker(p, request.workerId);
 
   if (generation === null || !isActiveOwner(p, generation, request.workerId)) return;
 
   const ready: GenerationReady = {
+    action: 'ready',
     protocol: BG_WORKER_PROTOCOL,
     generation,
     workerId: request.workerId,
@@ -849,51 +888,36 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
   };
 
   try {
-    writeJsonAtomic(p, readyPath(p, generation), ready);
+    if (!publishImmutableJson(p, decisionPath(p, generation), ready)) return;
   } catch (error) {
     log.debug(`hook-bg-worker: ready marker write failed: ${messageOf(error)}`);
 
     return;
   }
 
+  if (!isActiveOwner(p, generation, request.workerId)) return;
+  recoverInflight(p);
   const bootNow = Date.now();
   sweepPriorGenerations(p, generation);
   sweepTmp(p.tmp, bootNow, tmpTtlMs);
 
   const parentDir = path.dirname(p.dir);
 
+  const trustedBase = safeRealpath(bgWorkerBaseDir());
+
   const sweepDir = request.sweepBaseDir
-    ?? (safeRealpath(parentDir) === safeRealpath(bgWorkerBaseDir()) ? parentDir : undefined);
+    ?? (trustedBase && safeRealpath(parentDir) === trustedBase ? parentDir : undefined);
 
   if (sweepDir) {
-    sweepSiblingWorkerDirs(sweepDir, path.basename(p.dir), bootNow, tmpTtlMs, abandonedPendingTtlMs, abandonedDirTtlMs);
+    sweepSiblingWorkerDirs(sweepDir, path.basename(p.dir), bootNow, tmpTtlMs, abandonedPendingTtlMs);
   }
-
-  // Per-generation heartbeat file: even a paused old worker can never overwrite a successor generation's files.
-  const heartbeat = setInterval(() => {
-    try {
-      if (!isActiveOwner(p, generation, request.workerId)) return;
-
-      const hb: GenerationHeartbeat = {
-        protocol: BG_WORKER_PROTOCOL,
-        generation,
-        workerId: request.workerId,
-        workerPid: process.pid,
-        updatedAt: Date.now(),
-      };
-
-      writeJsonAtomic(p, hbPath(p, generation), hb);
-    } catch {
-      // A missed heartbeat self-heals on the next tick.
-    }
-  }, heartbeatMs);
-
-  heartbeat.unref();
 
   let terminatedOnTimeout = false;
 
   try {
     let lastActivity = Date.now();
+    let lastMaintenance = Date.now();
+    const retryAfter = new Map<string, number>();
 
     for (;;) {
       if (!isActiveOwner(p, generation, request.workerId)) {
@@ -902,7 +926,7 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
         return;
       }
 
-      const nextName = oldestPendingEntry(p);
+      const nextName = oldestPendingEntry(p, retryAfter, Date.now());
 
       if (nextName !== null) {
         const claim = claimOnePending(p, generation, request.workerId, nextName);
@@ -913,19 +937,22 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
           return;
         }
 
-        if (claim.kind === 'skip') continue;
-
-        if (claim.kind === 'retry-later') {
-          await sleep(pollMs);
+        if (claim.kind === 'skip') {
+          retryAfter.delete(nextName);
           continue;
         }
 
-        const passOutcome = await runPassWithWatchdog(claim.envelope, passTimeoutMs, deps.runEvent);
+        if (claim.kind === 'retry-later') {
+          retryAfter.set(nextName, Date.now() + 250);
+          continue;
+        }
+
+        retryAfter.delete(nextName);
+        const passOutcome = await runPassWithWatchdog(claim, passTimeoutMs, deps.runEvent);
 
         if (passOutcome === 'pass-timeout' || passOutcome === 'handler-timeout') {
           // Uncancelled async work may still touch process-global HOME/cwd/stdin: stop this generation and exit.
           terminatedOnTimeout = true;
-          clearInterval(heartbeat);
           writeStopMarker(p, generation, request.workerId, passOutcome);
           deps.onTerminate?.(passOutcome);
 
@@ -942,6 +969,15 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
         continue;
       }
 
+      const now = Date.now();
+
+      if (now - lastMaintenance >= 30_000) {
+        lastMaintenance = now;
+        sweepExpiredFiles(p.pending, now, abandonedPendingTtlMs);
+
+        for (const name of retryAfter.keys()) if (!fs.existsSync(path.join(p.pending, name))) retryAfter.delete(name);
+      }
+
       if (Date.now() - lastActivity >= idleTimeoutMs) {
         writeStopMarker(p, generation, request.workerId, 'idle');
 
@@ -952,8 +988,6 @@ export async function runBgWorker(request: BgWorkerRunRequest, deps: BgWorkerRun
       await sleep(pollMs);
     }
   } finally {
-    clearInterval(heartbeat);
-
     if (!terminatedOnTimeout) {
       try {
         process.chdir(os.tmpdir());

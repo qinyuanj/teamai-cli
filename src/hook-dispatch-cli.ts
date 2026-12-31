@@ -131,7 +131,9 @@ async function spawnBgWorkerProcess(
 ): Promise<boolean> {
   const args = [resolveCliEntry() ?? '', 'hook-dispatch', event, '--tool', tool, '--bg-worker', dir, '--bg-worker-id', workerId];
 
-  if (await trySpawnDetachedViaWmi(process.execPath, args, { cwd: os.tmpdir(), timeoutMs })) return true;
+  const result = await spawnViaWmi(process.execPath, args, { cwd: os.tmpdir(), timeoutMs });
+
+  if (result !== 'failed') return true;
 
   return spawnPlainDetached(process.execPath, args, '', os.tmpdir());
 }
@@ -145,36 +147,30 @@ async function scheduleBackground(
   hostSessionId: string | undefined,
   localConfig: LocalConfig | null,
 ): Promise<void> {
+  const dir = canUseWindowsBgWorker(event, tool, matcher) ? workerDirFor(tool, hostSessionId, localConfig, cwd) : null;
+
+  if (!dir) {
+    await spawnBackground(event, tool, matcher, payload, cwd);
+
+    return;
+  }
+
   const scheduleDeadline = Date.now() + BG_SCHEDULE_BUDGET_MS;
 
-  if (canUseWindowsBgWorker(event, tool, matcher)) {
-    const dir = workerDirFor(tool, hostSessionId, localConfig, cwd);
+  const outcome = await submitBackgroundToWorker(
+    { dir, event, tool, matcher, payload, home: memberHome() },
+    {
+      ackTimeoutMs: BG_WORKER_ACK_TIMEOUT_MS,
+      spawnWorker: (workerId, remainingMs) => spawnBgWorkerProcess(event, tool, dir, workerId, Math.min(BG_WORKER_WMI_SPAWN_CAP_MS, remainingMs)),
+    },
+  );
 
-    if (dir) {
-      const ackTimeoutMs = Math.min(BG_WORKER_ACK_TIMEOUT_MS, Math.max(100, scheduleDeadline - Date.now()));
+  if (outcome === 'worker') return;
 
-      const outcome = await submitBackgroundToWorker(
-        { dir, event, tool, matcher, payload, home: memberHome() },
-        {
-          ackTimeoutMs,
-          spawnWorker: (workerId, remainingMs) => spawnBgWorkerProcess(
-            event,
-            tool,
-            dir,
-            workerId,
-            Math.min(BG_WORKER_WMI_SPAWN_CAP_MS, Math.max(0, remainingMs)),
-          ),
-        },
-      );
+  if (outcome === 'unknown') {
+    log.debug('hook-dispatch: background worker ownership ambiguous after publish; skipping single-shot fallback to avoid duplicate delivery');
 
-      if (outcome === 'worker') return;
-
-      if (outcome === 'unknown') {
-        log.debug('hook-dispatch: background worker ownership ambiguous after publish; skipping single-shot fallback to avoid duplicate delivery');
-
-        return;
-      }
-    }
+    return;
   }
 
   const remainingFallbackMs = Math.max(0, scheduleDeadline - Date.now());
@@ -189,7 +185,7 @@ function defaultWorkerPassTimeoutMs(event: string, matcher: string): number {
   return Math.max(BG_WORKER_PASS_TIMEOUT_MS, maxHandlerMs + WORKER_WATCHDOG_MARGIN_MS);
 }
 
-async function runWorkerEvent(envelope: BgWorkerEnvelope): Promise<'ok' | 'tainted'> {
+async function runWorkerEvent(envelope: BgWorkerEnvelope, beginDispatch: () => boolean): Promise<'ok' | 'tainted'> {
   const [{ clearGitWorkerCaches }, { clearRecordedScopeCaches }, { resetToolInstancesForTests }, { resetDebugLogTarget }] = await Promise.all([
     import('./utils/git.js'),
     import('./dashboard-collector.js'),
@@ -198,6 +194,7 @@ async function runWorkerEvent(envelope: BgWorkerEnvelope): Promise<'ok' | 'taint
   ]);
 
   let hadHandlerTimeout = false;
+  let attemptedDispatch = false;
 
   try {
     await withProcessHome(envelope.home, async () => {
@@ -206,7 +203,17 @@ async function runWorkerEvent(envelope: BgWorkerEnvelope): Promise<'ok' | 'taint
       clearRecordedScopeCaches();
       resetToolInstancesForTests();
       handOffHookStdin(envelope.payload);
-      const outcome = await runHookDispatch(envelope.event, envelope.tool, envelope.matcher, { bgOnly: true });
+
+      const outcome = await runHookDispatch(envelope.event, envelope.tool, envelope.matcher, {
+        bgOnly: true,
+        beginDispatch: () => {
+          attemptedDispatch = true;
+
+          return beginDispatch();
+        },
+      });
+
+      if (!attemptedDispatch) beginDispatch();
       hadHandlerTimeout = outcome.hadHandlerTimeout;
     });
   } finally {
@@ -351,22 +358,26 @@ const STALE_PAYLOAD_AGE_MS = 10 * 60 * 1000;
  * line (`--stdin-file`); the child removes it as soon as it reads it, and on any
  * other exit.
  *
- * @returns true when the child was created; false when WMI refused or failed —
- *   the caller then falls back to the plain detached spawn.
+ * @returns true when the child was created or may still start (receipt timed out);
+ *   false on definite failure, when the caller may fall back to plain spawn.
  */
-export async function trySpawnDetachedViaWmi(
-  command: string,
-  args: string[],
-  options: { cwd?: string; stdin?: string; platform?: NodeJS.Platform; timeoutMs?: number } = {},
-): Promise<boolean> {
+type WmiSpawnOptions = { cwd?: string; stdin?: string; platform?: NodeJS.Platform; timeoutMs?: number };
+
+type WmiSpawnOutcome = 'started' | 'failed' | 'uncertain';
+
+export async function trySpawnDetachedViaWmi(command: string, args: string[], options: WmiSpawnOptions = {}): Promise<boolean> {
+  return await spawnViaWmi(command, args, options) !== 'failed';
+}
+
+async function spawnViaWmi(command: string, args: string[], options: WmiSpawnOptions): Promise<WmiSpawnOutcome> {
   // The platform is injectable for the same reason resolveCliPath's is: CI runs
   // ubuntu and macos only, so a hardcoded check would leave this entire path —
   // quoting, script assembly, refusal handling — untested everywhere.
   const { cwd, stdin, platform = process.platform, timeoutMs } = options;
 
-  if (platform !== 'win32') return false;
+  if (platform !== 'win32') return 'failed';
 
-  if (timeoutMs !== undefined && timeoutMs <= 0) return false;
+  if (timeoutMs !== undefined && timeoutMs <= 0) return 'failed';
   // No STDIN (a caller that only needs the escape, not a payload hand-off).
   let payloadFile: string | undefined;
 
@@ -376,7 +387,7 @@ export async function trySpawnDetachedViaWmi(
     try {
       fs.writeFileSync(payloadFile, stdin, 'utf8');
     } catch {
-      return false;
+      return 'failed';
     }
 
     args = [...args, '--stdin-file', payloadFile];
@@ -433,9 +444,15 @@ export async function trySpawnDetachedViaWmi(
 
     const result = await runPowerShell(script, remaining);
 
-    if (result.code === 0) return true;
+    if (result.code === 0) return 'started';
     timedOut = result.timedOut;
     lastDetail = result.timedOut ? 'timed out' : `exit ${result.code}${result.tail ? `: ${result.tail}` : ''}`;
+
+    if (!payloadFile && result.timedOut) {
+      log.debug(`hook-dispatch: worker WMI launch receipt uncertain (${lastDetail})`);
+
+      return 'uncertain';
+    }
 
     // Exit 3 is the provider refusing the call: the other spelling would be
     // refused the same way. Timeout also stops retrying so we stay inside the foreground budget.
@@ -443,8 +460,8 @@ export async function trySpawnDetachedViaWmi(
   }
 
   if (payloadFile) {
-    if (timedOut) {
-      // Atomic unlink decides whether a WMI child already claimed the payload before timeout.
+    if (timeoutMs !== undefined) {
+      // A failed receipt cannot prove whether a child claimed the payload.
       try {
         fs.unlinkSync(payloadFile);
       } catch (error) {
@@ -452,25 +469,27 @@ export async function trySpawnDetachedViaWmi(
         const code = parsedCode.success ? parsedCode.data.code : undefined;
 
         if (code === 'ENOENT') {
-          log.debug(`hook-dispatch: WMI spawn timed out after child claimed ${payloadFile}; skipping plain fallback`);
+          log.debug(`hook-dispatch: WMI launch ended after child claimed ${payloadFile}; skipping plain fallback`);
 
-          return true;
+          return 'started';
         }
 
-        log.debug(`hook-dispatch: WMI spawn timed out and ${payloadFile} could not be withdrawn (${code ?? 'error'}); skipping plain fallback`);
+        log.debug(`hook-dispatch: WMI launch ended and ${payloadFile} could not be withdrawn (${code ?? 'error'}); skipping plain fallback`);
 
-        return true;
+        return 'started';
       }
     } else {
       fs.rmSync(payloadFile, { force: true });
     }
   }
 
+  if (timedOut && !payloadFile) return 'uncertain';
+
   // Loud on purpose: a silent fallback here is exactly how the bug this path
   // exists for looked in the field (work never ran, nothing was logged).
   log.debug(`hook-dispatch: WMI escape unavailable (${lastDetail}) with cwd=${workingDir} - falling back to the plain detached spawn`);
 
-  return false;
+  return 'failed';
 }
 
 /** Run one PowerShell attempt; `code` is its exit status, `tail` its last output. */
@@ -685,6 +704,7 @@ export { deriveDispatchSessionId };
 /** The internal switches a detached child or its parent passes to a dispatch. */
 type HookDispatchOptions = {
   bgOnly?: boolean;
+  beginDispatch?: () => boolean;
   bgWorker?: string;
   bgWorkerId?: string;
   workerPassTimeoutMs?: number;
@@ -942,6 +962,7 @@ async function runHookDispatch(
         stdin[GIT_AT_STOP_PAYLOAD_KEY] = await readGitStateAtStop(cwd);
       }
 
+      if (options.beginDispatch && !options.beginDispatch()) return clean;
       const bgResult = await runDispatch(dispatcher, event, matcher, stdin, tool, 'background');
 
       return { hadHandlerTimeout: bgResult.hadHandlerTimeout };

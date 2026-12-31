@@ -81,6 +81,7 @@ function hangingPowerShell() {
     stdout: stream,
     stderr: stream,
     kill,
+    close(code: number) { handlers.get('close')?.forEach((handler) => handler(code)); },
     on(event: string, cb: (...args: unknown[]) => void) {
       handlers.set(event, [...(handlers.get(event) ?? []), cb]);
 
@@ -125,6 +126,7 @@ function deadPid(): number {
 function seedTicket(dir: string, generation: number, workerId: string, opts: { starterPid?: number; createdAt?: number; starterDeadlineAt?: number } = {}): void {
   fs.mkdirSync(path.join(dir, 'pending'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'inflight'), { recursive: true });
   const now = opts.createdAt ?? Date.now();
   fs.writeFileSync(path.join(dir, `gen-${generation}.ticket.json`), JSON.stringify({
     protocol: BG_WORKER_PROTOCOL,
@@ -137,10 +139,11 @@ function seedTicket(dir: string, generation: number, workerId: string, opts: { s
 }
 
 function seedReady(dir: string, generation: number, workerId: string, workerPid = process.pid): void {
-  fs.writeFileSync(path.join(dir, `gen-${generation}.ready.json`), JSON.stringify({
+  fs.writeFileSync(path.join(dir, `gen-${generation}.decision.json`), JSON.stringify({
     protocol: BG_WORKER_PROTOCOL,
     generation,
     workerId,
+    action: 'ready',
     workerPid,
     readyAt: Date.now(),
   }));
@@ -449,6 +452,7 @@ describe.skipIf(process.platform !== 'win32')('Windows post-tool-use background 
     expect(terminated).toEqual(['handler-timeout']);
     const dir = workerDirs[0];
     expect(inspectLatestGeneration(dir)?.stop?.reason).toBe('handler-timeout');
+    seedReady(dir, 1, inspectLatestGeneration(dir)!.ticket!.workerId, deadPid());
 
     await dispatchOne('codex', 'sess-taint', 'second');
     await waitUntil(() => bgCount === 2, 3000, 'second event processed by generation 2');
@@ -480,6 +484,45 @@ describe.skipIf(process.platform !== 'win32')('Windows post-tool-use background 
     const resClaimed = await trySpawnDetachedViaWmi('node', ['cli.js'], { platform: 'win32', stdin: '{"a":2}', timeoutMs: 80 });
     expect(resClaimed).toBe(true);
     expect(ps2.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps waiting for a late WMI worker without launching the same generation a second time', async () => {
+    const launcher = hangingPowerShell();
+    mockSpawn.mockImplementation((command: string, argv: string[]) => {
+      if (!/powershell\.exe$/i.test(command)) return fakeNodeChild();
+      const script = String(argv.at(-1));
+      const match = /--bg-worker\s+"?([^"'\s]+)"?\s+--bg-worker-id\s+"?([^"'\s]+)"?/.exec(script);
+
+      if (!match) return fakePowerShell(0);
+      const [, dir, id] = match;
+      workerDirs.push(dir);
+      setTimeout(() => {
+        runningWorkers.push(hookDispatchCli('post-tool-use', 'codex', '*', { bgWorker: dir, bgWorkerId: id }));
+      }, 2_650);
+
+      return launcher;
+    });
+
+    await dispatchOne('codex', 'late-wmi', 'run once');
+    expect(launcher.kill).toHaveBeenCalledTimes(1);
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    await waitUntil(() => mockDispatcher.dispatch.mock.calls.some((call) => call[4] === 'background'));
+    expect(mockDispatcher.dispatch.mock.calls.filter((call) => call[4] === 'background')).toHaveLength(1);
+  });
+
+  it.each(['codex', 'claude'])('keeps the legacy WMI budget outside worker reuse for %s', async (tool) => {
+    const launcher = hangingPowerShell();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    mockSpawn.mockImplementation(() => {
+      setTimeout(() => launcher.close(0), 30);
+
+      return launcher;
+    });
+
+    await dispatchOne(tool, tool === 'codex' ? undefined : 'legacy', 'plain hook');
+    expect(timers.mock.calls.some(([, delay]) => delay !== undefined && delay > 4_000 && delay <= 5_400)).toBe(false);
+    expect(launcher.kill).not.toHaveBeenCalled();
+    expect(String(psCalls()[0]?.[1].at(-1))).toContain('--bg-only');
   });
 
   it('exits without dispatching when a --bg-only stdinFile was already withdrawn by the parent', async () => {
@@ -529,7 +572,7 @@ describe('background worker state machine fault injection', () => {
   function startLoop(
     workerId: string,
     runEvent: (e: Envelope) => Promise<'ok' | 'tainted' | void>,
-    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; heartbeatMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
+    extra: { idleTimeoutMs?: number; passTimeoutMs?: number; onTerminate?: (reason: TerminateReason) => void; dir?: string; sweepBaseDir?: string; abandonedPendingTtlMs?: number; tmpTtlMs?: number } = {},
   ) {
     const p = runBgWorker({
       dir: extra.dir ?? dir,
@@ -537,11 +580,10 @@ describe('background worker state machine fault injection', () => {
       idleTimeoutMs: extra.idleTimeoutMs ?? 200,
       passTimeoutMs: extra.passTimeoutMs ?? 5_000,
       pollMs: 10,
-      heartbeatMs: extra.heartbeatMs ?? 100,
       sweepBaseDir: extra.sweepBaseDir,
       abandonedPendingTtlMs: extra.abandonedPendingTtlMs,
       tmpTtlMs: extra.tmpTtlMs,
-    }, { runEvent, onTerminate: extra.onTerminate }).catch(() => {});
+    }, { runEvent: async (envelope, beginDispatch) => { if (beginDispatch()) return runEvent(envelope); }, onTerminate: extra.onTerminate });
     loops.push(p);
 
     return p;
@@ -563,6 +605,16 @@ describe('background worker state machine fault injection', () => {
       },
     };
   }
+
+  it('rejects a second instance of the same generation before it can replace ready', async () => {
+    seedTicket(dir, 1, 'duplicate');
+    void startLoop('duplicate', async () => {}, { idleTimeoutMs: 1000 });
+    const original = fs.readFileSync(path.join(dir, 'gen-1.decision.json'), 'utf8');
+    const duplicate = startLoop('duplicate', async () => {}, { idleTimeoutMs: 500 });
+    const returned = await Promise.race([duplicate.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 100))]);
+    expect(returned).toBe(true);
+    expect(fs.readFileSync(path.join(dir, 'gen-1.decision.json'), 'utf8')).toBe(original);
+  });
 
   it('returns fallback, cleans pending, and writes spawn-failed stop marker when spawnWorker fails', async () => {
     const result = await submitBackgroundToWorker(
@@ -747,7 +799,7 @@ describe('background worker state machine fault injection', () => {
 
     const submit = (marker: string) => submitBackgroundToWorker(
       { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: JSON.stringify({ marker }), home: os.tmpdir() },
-      { spawnWorker, ackTimeoutMs: 4_000 },
+      { spawnWorker, ackTimeoutMs: 4_000, isWorkerGone: () => inspectLatestGeneration(dir)?.stop?.reason === 'pass-timeout' },
     );
 
     expect(await submit('slow')).toBe('worker');
@@ -766,33 +818,92 @@ describe('background worker state machine fault injection', () => {
     expect(fs.readdirSync(path.join(dir, 'pending'))).toEqual([]);
   });
 
-  it('never lets a paused old heartbeat overwrite a successor generation', async () => {
-    seedTicket(dir, 1, 'w1');
-    const origRename = fs.renameSync;
-    let interceptedOldHb = false;
+  it('lets a late ready claim defeat revocation and fences a late worker after revocation wins', async () => {
+    const stale = Date.now() - 10_000;
+    seedTicket(dir, 1, 'late', { createdAt: stale, starterDeadlineAt: stale });
+    const origLink = fs.linkSync;
+    const seen: string[] = [];
+    let interleaved = false;
 
-    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-      if (!interceptedOldHb && String(to).endsWith('gen-1.hb.json')) {
-        interceptedOldHb = true;
-        // Advance successor generation 2 to ready BEFORE old gen-1 heartbeat finishes renaming.
-        seedTicket(dir, 2, 'w2');
-        seedReady(dir, 2, 'w2', process.pid);
+    vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      if (!interleaved && String(to).endsWith('gen-1.decision.json')) {
+        interleaved = true;
+        void startLoop('late', async (envelope) => { seen.push(envelope.payload); });
       }
 
-      return origRename(from, to);
+      return origLink(from, to);
     });
 
-    const oldLoop = startLoop('w1', async () => {}, { idleTimeoutMs: 1_000, heartbeatMs: 30 });
-    await waitUntil(() => interceptedOldHb, 2000, 'old heartbeat intercepted');
-    await oldLoop;
+    const { spawnWorker, started } = spawnerFor(async (envelope) => { seen.push(envelope.payload); });
+    const submit = (payload: string) => submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload, home: dir },
+      { spawnWorker },
+    );
 
-    const latest = inspectLatestGeneration(dir);
-    expect(latest?.generation).toBe(2);
-    expect(latest?.ticket?.workerId).toBe('w2');
-    expect(latest?.ready?.workerId).toBe('w2');
-    expect(latest?.stop).toBeNull();
-    const oldStop = JSON.parse(fs.readFileSync(path.join(dir, 'gen-1.stop.json'), 'utf8')) as { reason: string };
-    expect(oldStop.reason).toBe('superseded');
+    expect(await submit('ready won')).toBe('worker');
+    expect(interleaved).toBe(true);
+    expect(started).toHaveLength(0);
+    expect(inspectLatestGeneration(dir)?.ready?.workerId).toBe('late');
+    await waitUntil(() => inspectLatestGeneration(dir)?.stop?.reason === 'idle');
+
+    seedTicket(dir, 2, 'too-late', { createdAt: stale, starterDeadlineAt: stale });
+    expect(await submit('revocation won')).toBe('worker');
+    await startLoop('too-late', async () => { throw new Error('revoked worker ran'); });
+    expect(inspectLatestGeneration(dir)?.generation).toBe(3);
+    expect(seen).toEqual(['ready won', 'revocation won']);
+  });
+
+  it('leaves an unreadable oldest envelope pending without starving a readable event', async () => {
+    seedTicket(dir, 1, 'worker');
+    const file = path.join(dir, 'pending', `${crypto.randomUUID()}.json`);
+    fs.writeFileSync(file, '{}');
+    const past = new Date(Date.now() - 1_000);
+    fs.utimesSync(file, past, past);
+    const open = fs.openSync;
+    let attempts = 0;
+    vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
+      if (target === file) {
+        attempts += 1;
+        if (attempts > 20) throw new Error('busy loop');
+        throw Object.assign(new Error('locked'), { code: 'EPERM' });
+      }
+
+      return open(target, flags, mode);
+    });
+    const seen: string[] = [];
+    void startLoop('worker', async (envelope) => { seen.push(envelope.payload); });
+    const result = await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'readable', home: dir },
+      { spawnWorker: async () => true, ackTimeoutMs: 400 },
+    );
+
+    expect(result).toBe('worker');
+    expect(seen).toEqual(['readable']);
+    expect(attempts).toBe(1);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it('recovers the staged payload after worker death before the handler starts', async () => {
+    seedTicket(dir, 1, 'staging');
+    const id = crypto.randomUUID();
+    const file = `${id}.json`;
+    const staged = path.join(dir, 'inflight', file);
+    fs.writeFileSync(path.join(dir, 'pending', file), JSON.stringify({
+      protocol: BG_WORKER_PROTOCOL, dispatchId: id, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'restore', home: dir, submittedAt: Date.now(),
+    }));
+    await runBgWorker({ dir, workerId: 'staging', passTimeoutMs: 40 }, {
+      runEvent: () => new Promise(() => {}),
+    });
+    expect(fs.existsSync(staged)).toBe(true);
+    seedReady(dir, 1, 'staging', deadPid());
+    const seen: string[] = [];
+    const { spawnWorker } = spawnerFor(async (envelope) => { seen.push(envelope.payload); });
+    expect(await submitBackgroundToWorker(
+      { dir, event: 'post-tool-use', tool: 'codex', matcher: '*', payload: 'new', home: dir },
+      { spawnWorker },
+    )).toBe('worker');
+    expect(seen.sort()).toEqual(['new', 'restore']);
+    expect(fs.readdirSync(path.join(dir, 'inflight'))).toEqual([]);
   });
 
   it('never loses an envelope submitted around the idle-exit boundary', async () => {
@@ -878,13 +989,16 @@ describe('background worker state machine fault injection', () => {
 
     const oldPending = path.join(deadKey, 'pending', `${crypto.randomUUID()}.json`);
     const oldTmp = path.join(deadKey, 'tmp', 'stale.tmp');
+    const oldInflight = path.join(deadKey, 'inflight', `${crypto.randomUUID()}.json`);
     const livePending = path.join(liveKey, 'pending', `${crypto.randomUUID()}.json`);
     fs.writeFileSync(oldPending, '{}');
     fs.writeFileSync(oldTmp, '{}');
+    fs.writeFileSync(oldInflight, '{}');
     fs.writeFileSync(livePending, '{}');
     const past = new Date(Date.now() - 10_000);
     fs.utimesSync(oldPending, past, past);
     fs.utimesSync(oldTmp, past, past);
+    fs.utimesSync(oldInflight, past, past);
     fs.utimesSync(livePending, past, past);
 
     const loop = startLoop('w-self', async () => {}, {
@@ -898,6 +1012,7 @@ describe('background worker state machine fault injection', () => {
 
     expect(fs.existsSync(oldPending)).toBe(false);
     expect(fs.existsSync(oldTmp)).toBe(false);
+    expect(fs.existsSync(oldInflight)).toBe(false);
     expect(fs.existsSync(livePending)).toBe(true);
   });
 
@@ -908,6 +1023,7 @@ describe('background worker state machine fault injection', () => {
 
     expect(canonical).toBeTruthy();
     expect(computeBgWorkerDir({ ...base, tool: 'pi' })).not.toBe(canonical);
+    expect(computeBgWorkerDir({ ...base, home: dir })).not.toBe(canonical);
     expect(computeBgWorkerDir({ ...base, sessionId: 'sess-2' })).not.toBe(canonical);
     expect(computeBgWorkerDir({ ...base, scopeKey: 'scope-2' })).not.toBe(canonical);
     expect(computeBgWorkerDir({ ...base, installKey: 'inst-2' })).not.toBe(canonical);
